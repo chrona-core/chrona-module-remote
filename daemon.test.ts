@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { digestOf, eventFrame, type RemoteRun, type ToolResult } from "../chrona-provider-kit/src";
@@ -73,9 +73,12 @@ test("bundled daemon authenticates, streams Pi, resumes, bridges tools and recon
   const command = join(directory, "pi"), profile = join(directory, "profile"), workspace = join(directory, "workspace");
   await mkdir(profile);
   await writeFile(command, fake, { mode: 0o700 });
+  const project = join(directory, "allowed", "project");
+  await mkdir(join(project, ".git"), { recursive: true });
+  await symlink(profile, join(directory, "allowed", "escape"));
   const launch = async () => {
     const child = Bun.spawn([process.execPath, join(import.meta.dir, "dist", "module", "daemon.js"), "--listen", "127.0.0.1:0", "--workspace", workspace,
-      "--pi-profile", profile, "--pi", command, "--pi-version", "0.85.0"], { env: { PATH: process.env.PATH, HOME: directory, CHRONA_REMOTE_TOKEN: token }, stdout: "pipe", stderr: "inherit" });
+      "--allow-root", join(directory, "allowed"), "--pi-profile", profile, "--pi", command, "--pi-version", "0.85.0"], { env: { PATH: process.env.PATH, HOME: directory, CHRONA_REMOTE_TOKEN: token }, stdout: "pipe", stderr: "inherit" });
     try {
       const reader = child.stdout.getReader();
       const address = await reader.read();
@@ -110,23 +113,37 @@ test("bundled daemon authenticates, streams Pi, resumes, bridges tools and recon
     expect((await daemon.request("health", undefined, false)).status).toBe(401);
     expect(await (await daemon.request("health")).json()).toMatchObject({ available: true });
     expect(await (await daemon.request("models")).json()).toMatchObject({ models: [{ id: "test/fixture", effort: { options: ["low", "high"] } }] });
-    expect((await start("turn-1", { tools: [{ name: "m_fixture_echo", description: "echo", parameters: { type: "object" } }] })).status).toBe(200);
+    expect((await daemon.request("directories", undefined, false)).status).toBe(401);
+    expect(await (await daemon.request("environment")).json()).toMatchObject({ directoryPolicy: { mode: "restricted", allowedRoots: [workspace, join(directory, "allowed")] } });
+    const browse = (path: string) => daemon.request(`directories?path=${encodeURIComponent(path)}`);
+    expect(await (await browse(join(directory, "allowed"))).json()).toMatchObject({ parentPath: null, entries: [{ name: "project", path: project, isGitRepo: true }] });
+    for (const cwd of [profile, join(directory, "allowed", "escape")]) {
+      expect((await browse(cwd)).status).toBe(403);
+      expect((await start("rejected", { cwd })).status).toBe(403);
+    }
+    expect((await start("turn-1", { cwd: project, tools: [{ name: "m_fixture_echo", description: "echo", parameters: { type: "object" } }] })).status).toBe(200);
     const call = await until(async () => (await events("turn-1")).find(event => event.kind === "tool_call"));
     expect(call).toMatchObject({ key: "call-1", name: "m_fixture_echo", args: { value: "ping" } });
     const result: ToolResult = { output: "pong" };
     expect((await daemon.request("operations/turn-1/tool-result", { callId: call.callId, result })).status).toBe(200);
     const first = await until(async () => (await status("turn-1")).outcome ?? undefined);
     expect(first.outcome).toBe("finished");
+    const transcript = await readFile(join(workspace, "contexts", "a".repeat(64), "sessions", `${first.sessionId}.jsonl`), "utf8");
+    expect(JSON.parse(transcript.split("\n")[0]).cwd).toBe(project);
     expect(await events("turn-1")).toContainEqual(expect.objectContaining({ kind: "live_partial", text: 'started "pong"' }));
     expect(await events("turn-1")).toContainEqual(expect.objectContaining({ kind: "transcript_item", item: expect.objectContaining({ text: 'started "pong"' }) }));
-    expect((await start("turn-2", { sessionId: first.sessionId })).status).toBe(200);
+    expect((await start("turn-2", { cwd: project, sessionId: first.sessionId })).status).toBe(200);
     expect((await until(async () => (await status("turn-2")).outcome ?? undefined)).outcome).toBe("finished");
     expect(await events("turn-2")).toContainEqual(expect.objectContaining({ kind: "transcript_item", item: expect.objectContaining({ text: "resumed hello" }) }));
-    expect((await start("turn-many", { sessionId: first.sessionId, prompt: "many" })).status).toBe(200);
+    expect((await start("turn-many", { cwd: project, sessionId: first.sessionId, prompt: "many" })).status).toBe(200);
     expect((await until(async () => (await status("turn-many")).outcome ?? undefined)).outcome).toBe("finished");
     const manyEvents = await events("turn-many");
     expect(manyEvents.filter(event => event.kind === "transcript_item")).toHaveLength(320);
     expect(JSON.stringify(manyEvents)).not.toContain("[Pi transcript gap]");
+    await rename(project, join(directory, 'allowed', 'moved-project'));
+    expect((await start('turn-2', { cwd: project, sessionId: first.sessionId })).status).toBe(200);
+    expect((await status('turn-2')).outcome?.outcome).toBe('finished');
+    expect((await start('new-missing-cwd', { cwd: project })).ok).toBe(false);
     expect((await start("timed", { prompt: "hang", deadline: new Date(Date.now() + 500).toISOString() })).status).toBe(200);
     expect((await until(async () => (await status("timed")).outcome ?? undefined)).outcome).toBe("timed_out");
     expect((await start("aborted", { prompt: "hang" })).status).toBe(200);

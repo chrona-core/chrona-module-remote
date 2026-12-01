@@ -3,6 +3,7 @@ import { mkdir, realpath, writeFile, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { createHash } from "node:crypto";
 import { createPiDriver } from "../chrona-provider-kit/src/drivers/pi";
+import { createDirectoryBrowser } from "../chrona-provider-kit/src/transport/directories";
 import { createRemoteDaemon } from "../chrona-provider-kit/src/transport/remote-daemon";
 
 declare const DAEMON_GUARDIAN: string;
@@ -44,6 +45,7 @@ async function resolveGuardian(resources: string, explicit?: string) {
 export async function main(args = process.argv.slice(2)) {
   const { values } = parseArgs({ args, options: {
     listen: { type: "string", default: "127.0.0.1:7821" }, workspace: { type: "string" },
+    "restrict-workspace": { type: "boolean" }, "allow-root": { type: "string", multiple: true },
     "pi-profile": { type: "string" }, "tls-cert": { type: "string" }, "tls-key": { type: "string" },
     pi: { type: "string" }, "pi-version": { type: "string", default: "1.5.2" }, guardian: { type: "string" },
   } });
@@ -63,7 +65,9 @@ export async function main(args = process.argv.slice(2)) {
   const chronaExtension = await embeddedAsset(resources, "mjs", Buffer.from(DAEMON_TOOL_EXTENSION), 0o600);
   const agentDir = values["pi-profile"] ? await realpath(values["pi-profile"]) : undefined;
   const driver = createPiDriver({ workspace, receipts, options: { command, agentDir, expectedVersion: values["pi-version"], chronaExtension, processHelper, workspaceRoot: workspace } });
-  const daemon = createRemoteDaemon({ driver, token, journal: join(state, "operations.sqlite") });
+  const roots = values["allow-root"] ?? [];
+  const directories = await createDirectoryBrowser(workspace, (values["restrict-workspace"] || roots.length) ? [workspace, ...roots.map(path => resolve(path))] : []);
+  const daemon = createRemoteDaemon({ driver, token, directories, journal: join(state, "operations.sqlite") });
   const listenHost = endpoint[1].replace(/^\[|\]$/g, "");
   const cert = values["tls-cert"], key = values["tls-key"];
   if (Boolean(cert) !== Boolean(key) || !cert && !["127.0.0.1", "::1", "localhost"].includes(listenHost)) {

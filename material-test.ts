@@ -21,8 +21,8 @@ try {
   assert.deepEqual(await app.handle("hosts", {}), []);
   assert.deepEqual(await app.handle("status", { operationId: "legacy" }), { operationId: "legacy", outcome: null, failure: false });
   await app.handle("save-host", { slug: "fixture", name: "Fixture", endpoint: "http://127.0.0.1:1", enabled: true });
-  assert.equal((registrations[0] as { id: string }).id, "remote-fixture");
-  assert.equal((await app.handle("health", { providerId: "remote-fixture" }) as { error: string }).error, "Remote credential is missing");
+  assert.equal((registrations[0] as { id: string }).id, "remote-fixture-pi");
+  assert.equal((await app.handle("health", { providerId: "remote-fixture-pi" }) as { error: string }).error, "Remote credential is missing");
 } finally {
   await app.stop();
   await rm(data, { recursive: true, force: true });

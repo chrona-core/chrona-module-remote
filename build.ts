@@ -1,6 +1,5 @@
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
-import { buildChronaPage } from "@chrona/web-ui/build-page";
 import { providerManifest } from "../chrona-provider-kit/src/shell/manifest";
 import { stageModuleMaterial } from "../chrona-module-pi/dependencies";
 import { endpoints } from "./schema";
@@ -40,7 +39,7 @@ export async function buildDaemon(outdir: string) {
     const posixSource = await readFile(join(import.meta.dir, "../Chrona/packages/process/native/guardian.c"), "utf8");
     const guardian = await findOrBuildGuardian(work);
     const extension = await Bun.build({
-      entrypoints: [join(import.meta.dir, "../chrona-module-pi/adapter/resources/chrona-tools.ts")], target: "node",
+      entrypoints: [join(import.meta.dir, "../chrona-provider-kit/src/drivers/pi/resources/chrona-tools.ts")], target: "node",
     });
     if (!extension.success) throw new AggregateError(extension.logs, "Pi tool extension build failed");
     const result = await Bun.build({ entrypoints: [join(import.meta.dir, "daemon-cli.ts")], target: "bun", outdir, naming: "daemon.js", minify: true,
@@ -60,17 +59,15 @@ export async function buildDaemon(outdir: string) {
 export async function buildModule(outdir: string) {
   await buildDaemon(outdir);
   const manifest = providerManifest({ name: "remote", description: "Remote Pi providers for Chrona Chat", entry: "index.ts", tests: ["test-entry.ts"],
-    keepAlive: true, activated: true, uses: ["agent.register", "runtime-callback.event", "tool-delegation.invoke", "secrets.get", "web.page-set"],
+    keepAlive: true, activated: true, uses: ["agent.register", "runtime-callback.event", "tool-delegation.invoke", "secrets.get"],
     effects: ["network"], data: { schema: 1 }, secrets: ["remote_provider_tokens"] }, endpoints);
   await writeFile(join(outdir, "module.json"), JSON.stringify(manifest, null, 2) + "\n");
-  const page = await buildChronaPage({ entry: join(import.meta.dir, "settings-ui.tsx"), module: "remote" });
-  await writeFile(join(outdir, "settings.js"), page.javascript);
   const runtime = await Bun.build({ entrypoints: [join(import.meta.dir, "runtime.ts"), join(import.meta.dir, "material-test.ts")],
     outdir, target: "bun", external: ["chrona"], minify: true });
   if (!runtime.success) throw new AggregateError(runtime.logs, "Remote module build failed");
   await writeFile(join(outdir, "index.ts"), 'import "./runtime.js";\n');
   await writeFile(join(outdir, "test-entry.ts"), 'import "./material-test.js";\n');
-  await stageModuleMaterial(outdir, { artifacts: ["runtime.js", "material-test.js", "settings.js", "daemon.js"],
+  await stageModuleMaterial(outdir, { artifacts: ["runtime.js", "material-test.js", "daemon.js"],
     build: { commands: ["bun run build"], toolchain: `Bun ${Bun.version}`, target: "bun" } });
 }
 

@@ -18,6 +18,7 @@ import type { StewardPorts } from "../Chrona/packages/kernel/src/ports";
 import "../Chrona/packages/kernel/src/modules/module-effects";
 import { Store } from "../chrona-module-chat/state";
 import { createRemoteDaemon, type AgentDriver, type RemoteOutcome } from "../chrona-provider-kit/src";
+import { createDirectoryBrowser } from "../chrona-provider-kit/src/transport/directories";
 
 const token = "offline-integration-token-53af";
 async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean): Promise<T> {
@@ -37,7 +38,7 @@ async function installPackaged(ports: StewardPorts, workspaceId: string, directo
   return { ...module, hash };
 }
 
-async function verifyInWeb(ports: StewardPorts, workspaceId: string, remoteId: string, onlineUrl: string) {
+async function verifyInWeb(ports: StewardPorts, workspaceId: string, remoteId: string, onlineUrl: string, projectPath: string, setOnline: (online: boolean) => void) {
   const webDirectory = join(import.meta.dir, "../chrona-module-web");
   const web = await installPackaged(ports, workspaceId, webDirectory);
   const chat = await installPackaged(ports, workspaceId, join(import.meta.dir, "../chrona-module-chat"));
@@ -62,7 +63,7 @@ async function verifyInWeb(ports: StewardPorts, workspaceId: string, remoteId: s
       const response = await fetch(new URL("/api/web/pages", server.url), { headers: { Authorization: `Bearer ${apiKey}` } });
       expect(response.status).toBe(200);
       return await response.json() as { module: string; id: string }[];
-    }, pages => pages.some(page => page.module === "remote" && page.id === "settings") && pages.some(page => page.module === "chat" && page.id === "main"));
+    }, pages => pages.some(page => page.module === "chat" && page.id === "main"));
     const setup = await fetch(new URL("/api/web/auth/setup", server.url), { method: "POST", headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }, body: JSON.stringify({ password: "remote-fixture-password" }) });
     expect(setup.status).toBe(200);
     browser = await puppeteer.launch({ executablePath: process.env.CHRONA_TEST_CHROME ?? "/run/current-system/sw/bin/google-chrome", headless: true,
@@ -71,18 +72,43 @@ async function verifyInWeb(ports: StewardPorts, workspaceId: string, remoteId: s
     await page.goto(server.url.href);
     expect(await page.evaluate(async () => (await fetch("/api/web/auth/login", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ password: "remote-fixture-password" }) })).status)).toBe(200);
-    await page.goto(new URL(`/apps/${remoteId}?tab=settings`, server.url).href);
-    await page.waitForFunction(() => document.body.innerText.includes("Add a host") || document.body.innerText.includes("添加远程主机"), { timeout: 8000 }).catch(async error => {
-      throw new Error(`Remote settings did not mount: ${(await page.$eval("body", body => body.innerText)).slice(0, 1200)}`, { cause: error });
-    });
+    await page.goto(new URL(`/modules/${remoteId}?tab=settings`, server.url).href);
     for (const [slug, endpoint] of [["online", onlineUrl], ["offline", "http://127.0.0.1:1"]]) {
-      await page.$$eval("form", (forms, fields) => {
-        const form = forms.find(item => item.querySelector<HTMLInputElement>("[name=slug]:not([readonly])"))!;
+      await page.waitForFunction(() => Array.from(document.querySelectorAll("button")).some(button => button.textContent === "添加远端主机" && !button.disabled), { timeout: 8000 });
+      await page.$$eval("button", buttons => buttons.find(button => button.textContent === "添加远端主机")!.click());
+      await page.waitForSelector('[role="dialog"] input[name="slug"]');
+      await page.$eval('[role="dialog"] form', (form, fields) => {
         for (const [key, value] of Object.entries(fields)) form.querySelector<HTMLInputElement>(`[name=${key}]`)!.value = value;
-        form.requestSubmit();
+        form.querySelector<HTMLInputElement>("[name=enabled]")!.checked = true;
+        form.querySelector<HTMLInputElement>("[data-settings-credential]")!.value = "offline-integration-token-53af";
+        (form as HTMLFormElement).requestSubmit();
       }, { slug, name: slug, endpoint });
-      await page.waitForFunction(slug => Array.from(document.querySelectorAll<HTMLInputElement>("[name=slug][readonly]")).some(input => input.value === slug), { timeout: 5000 }, slug);
+      await page.waitForFunction(endpoint => document.querySelector("main")?.textContent?.includes(endpoint), { timeout: 5000 }, endpoint);
     }
+    await page.$$eval('main li', rows => rows.find(row => row.querySelector('strong')?.textContent === 'online')!.querySelectorAll('button')[1]!.click());
+    await page.waitForFunction(() => document.querySelector('main')?.textContent?.includes('连接成功'), { timeout: 8000 });
+    await page.waitForFunction(() => Array.from(document.querySelectorAll('main li')).find(row => row.querySelector('strong')?.textContent === 'online')?.querySelector('button')?.disabled === false);
+    await page.$$eval('main li', rows => rows.find(row => row.querySelector('strong')?.textContent === 'online')!.querySelector('button')!.click());
+    await page.waitForSelector('[role="dialog"] input[name="slug"][disabled]');
+    await page.$eval('[role="dialog"] form', form => {
+      form.querySelector<HTMLInputElement>('input[name="name"]')!.value = 'fixture-online';
+      (form as HTMLFormElement).requestSubmit();
+    });
+    await page.waitForFunction(() => document.querySelector('main')?.textContent?.includes('fixture-online'));
+    const ownerHeaders = { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' };
+    const settingsEndpoint = new URL(`/api/web/modules/${remoteId}/settings`, server.url);
+    const extra = await fetch(settingsEndpoint, { method: 'POST', headers: ownerHeaders,
+      body: JSON.stringify({ action: 'upsert-item', collection: 'hosts', item: { slug: 'extra', name: 'Extra host', endpoint: 'http://127.0.0.1:2', enabled: false } }) });
+    expect(extra.ok).toBe(true);
+    const savedSecret = await fetch(new URL('/api/web/secrets/remote_provider_tokens', server.url), { method: 'POST', headers: ownerHeaders,
+      body: JSON.stringify({ value: { extra: token } }) });
+    expect(savedSecret.ok).toBe(true);
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector('main')?.textContent?.includes('Extra host'));
+    await page.$$eval('main li', rows => rows.find(row => row.querySelector('strong')?.textContent === 'Extra host')!.querySelectorAll('button')[2]!.click());
+    await page.waitForSelector('[role="alertdialog"] button[data-variant="danger"]');
+    await page.click('[role="alertdialog"] button[data-variant="danger"]');
+    await page.waitForFunction(() => !document.querySelector('main')?.textContent?.includes('Extra host'));
     for (const [width, height] of [[1440, 900], [1024, 768], [390, 844]]) {
       await page.setViewport({ width, height });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -98,6 +124,67 @@ async function verifyInWeb(ports: StewardPorts, workspaceId: string, remoteId: s
     }
     await page.click('[role=option]:not([aria-disabled="true"])');
     await page.waitForFunction(() => document.querySelector(".chat-model-button")?.textContent?.includes("Fixture"), { timeout: 5000 });
+    const button = async (label: string) => {
+      await page.waitForFunction(text => [...document.querySelectorAll('button')].some(item => item.textContent?.trim() === text && !item.disabled), { timeout: 5000 }, label);
+      await page.$$eval('button', (items, text) => items.find(item => item.textContent?.trim() === text && !item.disabled)!.click(), label);
+    };
+    await page.waitForSelector('.chat-welcome button[aria-label="Choose working directory"]', { timeout: 5000 });
+    await page.click('.chat-welcome button[aria-label="Choose working directory"]');
+    await page.waitForSelector('[role="dialog"] input[aria-label="Directory path"]:not(:disabled)');
+    await page.$eval<HTMLInputElement>('[role="dialog"] input[aria-label="Directory path"]', input => { input.focus(); input.select(); });
+    await page.keyboard.type(projectPath);
+    await button('Go');
+    await page.waitForFunction(() => [...document.querySelectorAll('[role="dialog"] small')].some(item => item.textContent?.includes('No subdirectories')), { timeout: 5000 });
+    expect(await page.$eval('nav[aria-label="Directory path"] [aria-current="location"]', item => item.getAttribute('title'))).toBe(projectPath);
+    await button('Select this directory');
+    await page.type('textarea', 'browser remote project');
+    await page.click('button[aria-label="Send"]');
+    await page.waitForFunction(() => document.querySelector('.chat-header .chat-workspace')?.textContent?.includes('Save as project'));
+    const admitted = await until(() => ports.db.run.findFirst({ where: { prompt: { startsWith: 'browser remote project' } }, include: { agentProvider: true } }), run => !!run);
+    expect(admitted?.cwd).not.toBe(projectPath);
+    expect(admitted?.agentProvider?.providerOptions).toMatchObject({ remoteCwd: projectPath });
+    const runs = createRuns(ports, workspaceId);
+    const claimed = await runs.claimNext('foreground');
+    if (!claimed || claimed.id !== admitted?.id) throw new Error('Project run was not claimed');
+    const channel = createProviderChannel(ports, claimed);
+    try {
+      const handle = await startLocalProvider(ports, workspaceId, { runId: claimed.id, token: claimed.token, lane: 'foreground', cwd: claimed.cwd,
+        sessionDir: join(ports.dataDir, 'sessions', claimed.sessionId!, '.chrona', 'sessions'), sessionId: null,
+        prompt: claimed.prompt, systemPrompt: 'Fixture', resources: 'configured', deadline: claimed.deadlineAt, events: channel.events });
+      await runs.finish(claimed.id, await handle.done, { stopEvidence: 'provider_exited' });
+    } finally { channel.close(); }
+    await page.reload();
+    await page.waitForFunction(() => document.body.textContent?.includes('project reply'), { timeout: 6000 });
+    await button('Save as project');
+    await button('Save');
+    await page.waitForFunction(() => !document.querySelector('[role="dialog"]') && !document.querySelector('.chat-header .chat-workspace button'));
+    setOnline(false);
+    await page.reload();
+    await page.waitForFunction(() => document.body.textContent?.includes('is offline'));
+    await page.type('textarea', 'draft while offline');
+    expect(await page.$eval('button[aria-label="Send"]', button => (button as HTMLButtonElement).disabled)).toBe(true);
+    expect(await page.evaluate(() => document.body.textContent?.includes('project reply'))).toBe(true);
+    const conversationId = new URL(page.url()).searchParams.get('conversation');
+    const owner = { ...kernelOrigin(workspaceId), caller: { kind: 'owner' as const, via: null } };
+    const mirrored = (await callSync(ports, owner, { moduleId: chat.id, tool: 'transcript-page' }, { id: conversationId, runId: claimed.id })).output as { json: string };
+    expect(JSON.parse(mirrored.json)).toMatchObject({ status: 'available', items: [{ text: 'project reply' }] });
+    setOnline(true);
+    await button('Retry connection');
+    await page.waitForFunction(() => !document.body.textContent?.includes('is offline'));
+    expect(await page.$eval('textarea', node => (node as HTMLTextAreaElement).value)).toBe('draft while offline');
+    expect(await page.$eval('button[aria-label="Send"]', button => (button as HTMLButtonElement).disabled)).toBe(false);
+    for (const [width, height] of [[1440, 900], [1024, 768], [390, 844]]) {
+      await page.setViewport({ width, height });
+      for (const language of ['en', 'zh-CN']) {
+        for (const theme of ['light', 'dark']) {
+          await page.evaluate((language, theme) => { localStorage.setItem('chrona.web.language', language); localStorage.setItem('chrona.theme', theme); }, language, theme);
+          await page.reload();
+          await page.waitForSelector('.chat-header .chat-workspace', { timeout: 5000 });
+          expect(await page.evaluate(({language, theme}) => document.documentElement.lang === language && document.documentElement.dataset.theme === theme &&
+            document.documentElement.scrollWidth <= innerWidth && document.documentElement.scrollHeight <= innerHeight, { language, theme })).toBe(true);
+        }
+      }
+    }
     return chat;
   } finally { await browser?.close(); server.stop(true); }
 }
@@ -107,8 +194,11 @@ test("Chat through the built remote module supports multiple hosts, confirmation
   const dataDir = await mkdtemp(join(tmpdir(), "chrona-remote-chat-test-")), db = testDb({ injectedAgent: false });
   const databases = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
   const workspaceId = (await db.workspace.create({ data: { name: "isolated remote Chat" } })).id;
+  let online = true;
+  const projectPath = join(dataDir, 'browser-project');
+  await mkdir(join(projectPath, '.git'), { recursive: true });
   const finished = new Map<string, PromiseWithResolvers<RemoteOutcome>>();
-  let admittedSession: string | null = null, injected: string | undefined;
+  let admittedSession: string | null = null, admittedCwd: string | undefined, injected: string | undefined;
   const driver: AgentDriver = {
     async health() { return { name: "Fixture", available: true, complete: false, supportsRunModel: true, sandboxed: false,
       error: null, hostname: "fixture-daemon", platform: "linux", workspaceRoot: "/remote-workspace" }; },
@@ -116,9 +206,13 @@ test("Chat through the built remote module supports multiple hosts, confirmation
     async startSession(run, emit, beforeLaunch) {
       beforeLaunch();
       admittedSession = run.sessionId;
+      admittedCwd = run.cwd;
       const receipt = Promise.withResolvers<RemoteOutcome>();
       finished.set(run.operationId, receipt);
-      if (run.prompt === "fail tool") {
+      if (run.prompt.startsWith('browser remote project')) {
+        emit({ kind: 'transcript_item', item: { kind: 'text', at: new Date().toISOString(), text: 'project reply' } });
+        receipt.resolve({ outcome: 'finished', sessionId: 'browser-project-session', error: null });
+      } else if (run.prompt === "fail tool") {
         emit({ kind: "tool_call", callId: "call-invalid", name: "m_remote_echo_say", args: { value: "bad", token: "bad" }, key: "remote-echo-bad" });
       } else if (run.prompt !== "stop turn") {
         emit({ kind: "live_partial", text: run.sessionId ? "continued stream" : "remote streamed" });
@@ -147,9 +241,11 @@ test("Chat through the built remote module supports multiple hosts, confirmation
       };
     },
   };
-  const daemon = createRemoteDaemon({ driver, token, journal: join(dataDir, "daemon.sqlite") });
+  const directories = await createDirectoryBrowser(dataDir);
+  const daemon = createRemoteDaemon({ driver, token, directories, journal: join(dataDir, "daemon.sqlite") });
   let startRejection: 413 | 429 | undefined;
   const http = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    if (!online) return new Response(null, { status: 503 });
     if (startRejection && new URL(request.url).pathname === "/v1/operations/start") return new Response(null, { status: startRejection });
     return daemon.fetch(request);
   } });
@@ -166,7 +262,7 @@ test("Chat through the built remote module supports multiple hosts, confirmation
   const channels: ReturnType<typeof createProviderChannel>[] = [];
   try {
     const remote = await installPackaged(ports, workspaceId, join(import.meta.dir, "dist", "module"));
-    const browserChat = process.env.CHRONA_REMOTE_BROWSER === "1" ? await verifyInWeb(ports, workspaceId, remote.id, http.url.origin) : undefined;
+    const browserChat = process.env.CHRONA_REMOTE_BROWSER === "1" ? await verifyInWeb(ports, workspaceId, remote.id, http.url.origin, projectPath, value => { online = value; }) : undefined;
     const chat = browserChat ?? await db.module.create({ data: { workspaceId, name: "chat", status: "active", activeHash: "fixture" } });
     const chatManifest = moduleManifestSchema.parse(await Bun.file(join(import.meta.dir, "../chrona-module-chat/module.json")).json());
     const chatHash = browserChat?.hash ?? await installTestModuleVersion(ports, chat, chatManifest);
@@ -180,12 +276,21 @@ test("Chat through the built remote module supports multiple hosts, confirmation
       await callSync(ports, owner, { moduleId: remote.id, tool: "save-host" }, { slug, endpoint, name: slug, enabled: true });
     }
     const catalog = (await callSync(ports, origin, "agent.providers", {})).output;
-    expect(catalog).toMatchObject({ items: [{ id: "remote-missing", available: false }, { id: "remote-offline", available: false }, { id: "remote-online", available: true }] });
-    expect((await callSync(ports, origin, "agent.inspect", { providerId: "remote-online", query: "models", version: 1 })).output)
+    expect(catalog).toMatchObject({ items: expect.arrayContaining([{ id: "remote-missing-pi", available: false }, { id: "remote-offline-pi", available: false }, { id: "remote-online-pi", available: true }].map(item => expect.objectContaining(item))) });
+    expect((await callSync(ports, origin, "agent.inspect", { providerId: "remote-online-pi", query: "environment", version: 1 })).output)
+      .toMatchObject({ data: { locality: "remote", hostId: "online", driver: "pi", defaultCwd: dataDir } });
+    expect((await callSync(ports, origin, "agent.inspect", { providerId: "remote-online-pi", query: "directories", version: 1, args: { path: dataDir } })).output)
+      .toMatchObject({ data: { currentPath: dataDir, entries: expect.arrayContaining([{ name: 'browser-project', path: projectPath, isGitRepo: true }]) } });
+    expect((await callSync(ports, origin, "agent.inspect", { providerId: "remote-online-pi", query: "models", version: 1 })).output)
       .toMatchObject({ data: { models: [{ id: "fixture/model", effort: { options: ["off", "high"] } }] } });
     store = new Store(join(dataDir, "chat"), join(dataDir, "chat-content"), async (target, args, options) => (await callSync(ports, origin, target, args, options)).output);
     const chatStore = store;
-    const conversation = chatStore.create("remote-online", [{ moduleId: echo.id, tool: "say" }]);
+    const binding = { locality: 'remote' as const, hostId: 'online', hostName: 'Online', path: projectPath };
+    const conversation = chatStore.create("remote-online-pi", [{ moduleId: echo.id, tool: "say" }], undefined, false, false, undefined, { ...binding, projectId: null });
+    const sibling = chatStore.create('remote-online-pi', [], undefined, false, false, undefined, { ...binding, projectId: null });
+    const project = chatStore.createProject(binding);
+    expect(chatStore.get(conversation.id).workspace.projectId).toBe(project.id);
+    expect(chatStore.get(sibling.id).workspace.projectId).toBe(project.id);
     async function send(key: string, prompt: string) {
       const current = chatStore.get(conversation.id);
       chatStore.draft(conversation.id, { draft: prompt }, current.revision);
@@ -205,6 +310,7 @@ test("Chat through the built remote module supports multiple hosts, confirmation
     const first = await send("first", "first turn");
     const waiting = await until(() => chatStore.reconcile(conversation.id), value => Boolean(value.active?.interactions.length));
     expect(waiting.active).toMatchObject({ liveReply: "remote streamed" });
+    expect(admittedCwd).toBe(projectPath);
     const card = waiting.active!.interactions[0];
     await chatStore.operate(conversation.id, "confirm", "answer", { questionId: card.id, answer: { decision: "submit", value: 0 } });
     await until(async () => (await db.run.findUniqueOrThrow({ where: { id: first.id } })).status, value => value === "finished");
@@ -237,7 +343,7 @@ test("Chat through the built remote module supports multiple hosts, confirmation
     expect((await db.run.findUniqueOrThrow({ where: { id: stopped.id } })).stopStatus).toBe("confirmed");
     await callSync(ports, owner, hostTool, { ...host, enabled: true });
     async function rejectedRun(key: string, systemPrompt: string, beforeStart: () => void) {
-      await callSync(ports, origin, "agent.run", { providerId: "remote-online", prompt: key, lane: "background" }, { key });
+      await callSync(ports, origin, "agent.run", { providerId: "remote-online-pi", prompt: key, lane: "background" }, { key });
       const runs = createRuns(ports, workspaceId), queued = await runs.claimNext("background");
       if (!queued) throw new Error("Run was not queued");
       beforeStart();

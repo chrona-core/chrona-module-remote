@@ -13,7 +13,8 @@ export const hostInput = z.strictObject({ slug, name: z.string().trim().min(1).m
 export const hostView = z.strictObject({ slug, name: z.string(), endpoint: z.string(), enabled: z.boolean(), tokenConfigured: z.boolean() });
 const storedHost = hostInput.extend({ removed: z.boolean() });
 export type Host = z.infer<typeof storedHost>;
-export const providerId = (host: Pick<Host, "slug">) => `remote-${host.slug.replaceAll("_", "-")}`;
+export const legacyProviderId = (host: Pick<Host, "slug">) => `remote-${host.slug.replaceAll("_", "-")}`;
+export const providerId = (host: Pick<Host, "slug">, driver = "pi") => `${legacyProviderId(host)}-${driver}`;
 export const revision = (host: Host) => digestOf(host);
 
 export function openHosts(path: string, active: (slug: string) => boolean) {

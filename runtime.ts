@@ -15,10 +15,4 @@ mountProviderRuntime({
   component: "remote",
   endpoints,
   app,
-  page: {
-    id: "settings",
-    title: "Remote hosts",
-    bundle: "settings.js",
-    tools: ["hosts", "save-host", "remove-host", "test-host"],
-  },
 });

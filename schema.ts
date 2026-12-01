@@ -10,6 +10,15 @@ export const inspectInput = providerInspectInput.extend({ providerId: routed.sha
 export const transcriptInput = routed.extend({ sessionDir: runtimeStartSchema.shape.sessionDir,
   limit: z.number().int().min(1).max(300), runId: operationId.optional(), page: z.literal(true).optional(), cursor: z.string().min(1).max(100).optional() });
 export const inject = operation.extend({ message: z.string().min(1).max(2 * 1024 * 1024) });
+export const settingsInput = z.strictObject({
+  action: z.enum(["read", "upsert-item", "delete-item", "item-action"]).default("read"),
+  collection: z.literal("hosts").optional(), item: hostInput.optional(), itemKey: slug.optional(), actionId: z.literal("test").optional(),
+}).refine(value => value.action === "read" || (value.collection === "hosts" &&
+  (value.action === "upsert-item" ? !!value.item : !!value.itemKey && (value.action === "delete-item" || value.actionId === "test"))));
+const settingsOutput = z.union([
+  z.object({ version: z.literal(1), sections: z.array(z.looseObject({ id: z.string(), title: z.string() })), values: z.looseObject({}) }),
+  z.object({ ok: z.boolean(), message: z.string() }),
+]);
 export const endpoints = {
   health: { input: routed, output: runtimeHealthSchema, readOnly: true },
   start: { input: startInput, output: operation },
@@ -20,6 +29,7 @@ export const endpoints = {
   release: { input: operation, output: z.strictObject({ released: z.literal(true) }) },
   transcript: { input: transcriptInput, output: z.union([runtimeTranscriptSchema, z.strictObject({ items: runtimeTranscriptSchema,
     nextCursor: z.string().nullable(), gaps: z.array(z.strictObject({ reason: z.string() })) })]), readOnly: true },
+  settings: { input: settingsInput, output: settingsOutput, visibility: "owner" },
   hosts: { input: z.strictObject({}), output: z.array(hostView), readOnly: true, visibility: "owner" },
   "save-host": { input: hostInput, output: hostView, visibility: "owner" },
   "remove-host": { input: z.strictObject({ slug }), output: hostView, visibility: "owner" },
