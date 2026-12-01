@@ -1,0 +1,379 @@
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { z } from "zod";
+import type { AgentProviderRegistration, providerModelsV1 } from "@chrona/contracts/steward";
+import {
+  createModelCache, createRemoteClient, digestOf, openTranscriptStore, ProviderError,
+   redact, redactTranscript, remoteOutcome, remoteRun, runtimeBridge, syncProviders,
+  type RemoteEvent, type RemoteRun, type RuntimeCall, type ToolResult,
+} from "../chrona-provider-kit/src";
+import { openHosts, providerId, revision, secretName, type Host } from "./hosts-config";
+import { endpoints, inject, inspectInput, startInput, transcriptInput } from "./schema";
+
+type Start = z.infer<typeof startInput>;
+type Operation = { operationId: string; slug: string; endpoint: string; directory: string; digest: string; seq: number; dispatched: number; stopping: number; outcome: string | null };
+type PendingTool = { operationId: string; callId: string; event: string; result: string | null };
+type Live = { callbacks: string; tools: NonNullable<Start["tools"]>; run: RemoteRun; partial?: string };
+type ModelsData = z.infer<typeof providerModelsV1>;
+const deterministicToolCodes = new Set(["invalid", "not_found", "conflict", "failed", "unavailable"]);
+const unavailable = (error: string) => ({ name: "Pi", supportsRunModel: true, complete: false, available: false, sandboxed: false, error });
+const explain = (error: unknown) => error instanceof ProviderError ? error.message : "Remote daemon did not respond";
+const wait = (delay: number, signal: AbortSignal) => new Promise<void>(resolve => {
+  const timer = setTimeout(wake, delay);
+  function wake() { clearTimeout(timer); signal.removeEventListener("abort", wake); resolve(); }
+  signal.addEventListener("abort", wake, { once: true });
+  if (signal.aborted) wake();
+});
+
+function declaration(host: Host): AgentProviderRegistration {
+  return { id: providerId(host), name: host.name, protocolVersion: 1,
+    capabilities: { conversation: true, completion: false, native: false, images: false, interactions: false, resume: true, liveTranscript: true },
+    endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", inspect: "inspect" },
+    inspections: [{ query: "models", scope: "provider", version: 1 }], configuration: { tool: "hosts", page: "settings", revision: revision(host) },
+  };
+}
+
+export function createRemoteApplication(data: string, call: RuntimeCall, transport = fetch) {
+  mkdirSync(data, { recursive: true, mode: 0o700 });
+  const db = new Database(join(data, "operations.sqlite"), { create: true, strict: true });
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 3000;" +
+    "CREATE TABLE IF NOT EXISTS runs (operationId TEXT PRIMARY KEY, slug TEXT NOT NULL, endpoint TEXT NOT NULL, directory TEXT NOT NULL, digest TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, dispatched INTEGER NOT NULL DEFAULT 0, stopping INTEGER NOT NULL DEFAULT 0, outcome TEXT);" +
+    "CREATE TABLE IF NOT EXISTS pending_tools (operationId TEXT NOT NULL, callId TEXT NOT NULL, event TEXT NOT NULL, result TEXT, PRIMARY KEY(operationId, callId));");
+  const columns = db.query<{ name: string }, []>("PRAGMA table_info(runs)").all();
+  // Older unsettled rows may already have been delivered.
+  if (!columns.some(column => column.name === "dispatched")) db.exec("ALTER TABLE runs ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 1");
+  if (!columns.some(column => column.name === "stopping")) db.exec("ALTER TABLE runs ADD COLUMN stopping INTEGER NOT NULL DEFAULT 0");
+  const find = db.query<Operation, [string]>("SELECT * FROM runs WHERE operationId = ?");
+  const active = db.query<{ slug: string }, [string]>("SELECT slug FROM runs WHERE slug = ? AND outcome IS NULL LIMIT 1");
+  const open = db.query<Operation, []>("SELECT * FROM runs WHERE outcome IS NULL");
+  const insert = db.query("INSERT INTO runs (operationId, slug, endpoint, directory, digest, dispatched, stopping) VALUES (?, ?, ?, ?, ?, 0, 0)");
+  const checkpoint = db.query("UPDATE runs SET seq = ?, outcome = ?, dispatched = coalesce(?, dispatched) WHERE operationId = ?");
+  const dispatch = db.query("UPDATE runs SET dispatched = 1 WHERE operationId = ? AND stopping = 0 AND outcome IS NULL");
+  const stopRequest = db.query("UPDATE runs SET stopping = 1 WHERE operationId = ? AND outcome IS NULL");
+  const saveToolCall = db.query("INSERT INTO pending_tools (operationId, callId, event, result) VALUES (?, ?, ?, NULL) ON CONFLICT(operationId, callId) DO NOTHING");
+  const saveToolResult = db.query("UPDATE pending_tools SET result = ? WHERE operationId = ? AND callId = ?");
+  const deleteToolCall = db.query("DELETE FROM pending_tools WHERE operationId = ? AND callId = ?");
+  const clearToolCalls = db.query("DELETE FROM pending_tools WHERE operationId = ?");
+  const listPendingTools = db.query<PendingTool, [string]>("SELECT * FROM pending_tools WHERE operationId = ?");
+  const recordToolCall = db.transaction((id: string, seq: number, event: Extract<RemoteEvent, { kind: "tool_call" }>) => {
+    saveToolCall.run(id, event.callId, JSON.stringify(event));
+    checkpoint.run(seq, null, null, id);
+  });
+  const hosts = openHosts(join(data, "hosts.sqlite"), slug => active.get(slug) !== null);
+  const bridge = runtimeBridge(call), live = new Map<string, Live>(), following = new Map<string, Promise<void>>();
+  const executingTools = new Map<string, Promise<void>>();
+  const pollWake = new Map<string, AbortController>();
+  const stopping = new AbortController();
+  const modelCache = createModelCache<ModelsData>(15_000);
+  let mutations: Promise<unknown> = Promise.resolve();
+  let registrationDirty = true;
+  const log = (event: string, error: unknown) => console.error(JSON.stringify({ component: "remote", event, error: explain(error) }));
+  function wakeFollow(id: string) { pollWake.get(id)?.abort(); }
+  function change<T>(work: () => Promise<T>) {
+    const pending = mutations.then(work);
+    mutations = pending.catch(error => log("configuration_failed", error));
+    return pending;
+  }
+  async function sync(changed?: string) {
+    const failures = await syncProviders(hosts.list().map(declaration), args => call("agent.register", args));
+    registrationDirty = failures.some(({ error }) => !(error && typeof error === "object" && "code" in error && error.code === "conflict"));
+    for (const { error } of failures) log("host_registration_failed", error);
+    if (changed && failures.some(({ id }) => id === changed)) throw new ProviderError("conflict", "Host was saved locally but its provider registration failed");
+  }
+  async function credentials() {
+    try { return z.strictObject({ value: z.record(z.string(), z.string()) }).parse(await call("secrets.get", { name: secretName })).value; }
+    catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "unavailable") return {};
+      throw error;
+    }
+  }
+  async function client(host: Pick<Host, "slug" | "endpoint">) {
+    const values = await credentials();
+    const token = Object.hasOwn(values, host.slug) ? values[host.slug] : undefined;
+    if (!token) throw new ProviderError("invalid", "Remote credential is missing");
+    return { token, remote: createRemoteClient(host.endpoint, token, transport) };
+  }
+  function findHost(id: string) { return hosts.list().find(host => providerId(host) === id); }
+  async function health(host?: Host, checkDisabled = false) {
+    if (!host || host.removed || !host.enabled && !checkDisabled) return unavailable("Remote host is disabled or removed");
+    try {
+      const { remote, token } = await client(host);
+      const { hostname: _host, platform: _os, workspaceRoot: _root, ...result } = await remote.health();
+      return redactTranscript(result, [token]);
+    } catch (error) { return unavailable(explain(error)); }
+  }
+  async function view(host: Host, values?: Record<string, string>) {
+    const { removed: _removed, ...fields } = host;
+    const saved = values ?? await credentials();
+    return { ...fields, tokenConfigured: Object.hasOwn(saved, host.slug) && Boolean(saved[host.slug]) };
+  }
+  function operation(id: string) {
+    const row = find.get(id);
+    if (!row) throw new ProviderError("not_found", "Remote operation is unknown locally");
+    return row;
+  }
+  async function delegate(event: Extract<RemoteEvent, { kind: "tool_call" }>, token: string, binding?: Live): Promise<ToolResult> {
+    const tool = binding?.tools.find(tool => tool.name === event.name);
+    if (!tool) return { error: "Local Chrona tool grant is unavailable" };
+    if (JSON.stringify(event.args).includes(JSON.stringify(token).slice(1, -1))) {
+      return { error: "Tool request contains a transport credential" };
+    }
+    try { return { output: z.json().parse((await bridge.tool(tool.reference, event.args, event.key, event.timeoutSeconds)) ?? null) }; }
+    catch (error) {
+      const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "unknown";
+      const message = error instanceof Error && error.message ? redact(error.message, [token], 1500) : "";
+      if (code === "forbidden") return { error: message || "Local Chrona declined the tool call" };
+      if (deterministicToolCodes.has(code)) return { error: message || `Local Chrona tool failed (${code})` };
+      return { error: "Local Chrona could not confirm the tool result" };
+    }
+  }
+  function scheduleToolExecution(id: string, event: Extract<RemoteEvent, { kind: "tool_call" }>, token: string, binding?: Live) {
+    const key = `${id}:${event.callId}`;
+    if (executingTools.has(key) || stopping.signal.aborted) return;
+    const task = (async () => {
+      const row = operation(id);
+      if (row.outcome || row.stopping) return;
+      const result = await delegate(event, token, binding);
+      saveToolResult.run(JSON.stringify(result), id, event.callId);
+      wakeFollow(id);
+    })().catch(error => log("tool_execution_failed", error)).finally(() => executingTools.delete(key));
+    executingTools.set(key, task);
+  }
+  async function flushToolResults(id: string, remote: ReturnType<typeof createRemoteClient>, token: string, binding?: Live) {
+    for (const item of listPendingTools.all(id)) {
+      const row = operation(id);
+      if (row.outcome || row.stopping) return;
+      if (item.result === null) {
+        const event = JSON.parse(item.event) as Extract<RemoteEvent, { kind: "tool_call" }>;
+        scheduleToolExecution(id, event, token, binding);
+        continue;
+      }
+      const result = JSON.parse(item.result) as ToolResult;
+      try {
+        await remote.toolResult(id, { callId: item.callId, result });
+        deleteToolCall.run(id, item.callId);
+      } catch (error) {
+        if (error instanceof ProviderError && error.code === "conflict" && (await remote.status(id)).outcome) {
+          deleteToolCall.run(id, item.callId);
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
+  async function settleLocally(row: Operation, outcome: z.infer<typeof remoteOutcome>, binding = live.get(row.operationId)) {
+    checkpoint.run(row.seq, JSON.stringify(outcome), row.dispatched, row.operationId);
+    clearToolCalls.run(row.operationId);
+    if (binding) await bridge.event(binding.callbacks, { kind: "settled", operationId: row.operationId, outcome });
+  }
+  function follow(id: string) {
+    if (following.has(id) || stopping.signal.aborted) return;
+    const work = (async () => {
+      const binding = live.get(id);
+      let delay = 125;
+      let launchPending = Boolean(binding);
+      while (!stopping.signal.aborted) {
+        const row = operation(id);
+        if (row.outcome) return;
+        try {
+          if (!row.dispatched && (!binding || row.stopping || binding.run.deadline && Date.parse(binding.run.deadline) <= Date.now())) {
+            await settleLocally(row, { outcome: "unavailable", sessionId: null, error: "Remote operation did not start" }, binding);
+            return;
+          }
+          let connection: Awaited<ReturnType<typeof client>>;
+          try {
+            connection = await client(row);
+          } catch (error) {
+            const current = operation(id);
+            if (current.outcome) return;
+            if (current.dispatched) throw error;
+            await settleLocally(current, { outcome: "unavailable", sessionId: null, error: explain(error) }, binding);
+            return;
+          }
+          const { remote, token } = connection;
+          const current = operation(id);
+          if (current.outcome) return;
+          if (current.stopping || launchPending && binding?.run.deadline && Date.parse(binding.run.deadline) <= Date.now()) {
+            stopRequest.run(id);
+            await remote.abort(id);
+          } else if (launchPending && binding && dispatch.run(id).changes) {
+            try { await remote.start(binding.run); }
+            catch (error) {
+              const rejected = error instanceof ProviderError && (error.code === "invalid" || error.code === "capacity");
+              const refused = error instanceof TypeError && "code" in error && error.code === "ECONNREFUSED";
+              if (!current.dispatched && (rejected || refused) && !operation(id).stopping) {
+                await settleLocally(current, { outcome: "unavailable", sessionId: null, error: explain(error) }, binding);
+                return;
+              }
+              if (rejected || error instanceof ProviderError && error.code === "conflict") stopRequest.run(id);
+              throw error;
+            }
+            launchPending = false;
+          }
+          const observed = await remote.status(id).catch(async error => {
+            if (binding || !(error instanceof ProviderError) || error.code !== "not_found") throw error;
+            await remote.abort(id);
+            return remote.status(id);
+          });
+          if (!observed.outcome && !operation(id).stopping) {
+            await flushToolResults(id, remote, token, binding);
+          }
+          const poll = new AbortController();
+          pollWake.set(id, poll);
+          let frames: Awaited<ReturnType<typeof remote.events>>;
+          try {
+            frames = await remote.events(id, operation(id).seq, {
+              waitMs: observed.outcome ? 0 : 10_000,
+              signal: AbortSignal.any([stopping.signal, poll.signal]),
+            });
+          } catch (error) {
+            if (poll.signal.aborted && !stopping.signal.aborted) { delay = 125; continue; }
+            throw error;
+          } finally {
+            if (pollWake.get(id) === poll) pollWake.delete(id);
+          }
+          for (const { seq, event } of frames) {
+            if (stopping.signal.aborted) return;
+            if (event.kind === "transcript_item") {
+              const store = openTranscriptStore(row.directory, [token]);
+              try { store.append(id, seq, event.item); }
+              finally { store.close(); }
+              checkpoint.run(seq, null, null, id);
+            } else if (event.kind === "live_partial") {
+              if (binding) binding.partial = redact(event.text, [token], 24_000);
+              checkpoint.run(seq, null, null, id);
+            } else if (event.kind === "tool_call") {
+              if (!observed.outcome && !operation(id).stopping) {
+                recordToolCall.immediate(id, seq, event);
+                scheduleToolExecution(id, event, token, binding);
+              } else {
+                checkpoint.run(seq, null, null, id);
+              }
+            } else if (event.kind === "settled") {
+              await settleLocally({ ...operation(id), seq }, redactTranscript(event.outcome, [token]), binding);
+              return;
+            }
+          }
+          if (!observed.outcome && !operation(id).stopping) {
+            await flushToolResults(id, remote, token, binding);
+          }
+          delay = 125;
+        } catch (error) {
+          if (stopping.signal.aborted) return;
+          if (delay === 125) log("operation_disconnected", error);
+          await wait(delay, stopping.signal);
+          delay = Math.min(5000, delay * 2);
+        }
+      }
+    })().catch(error => log("follow_failed", error)).finally(() => { following.delete(id); live.delete(id); pollWake.delete(id); });
+    following.set(id, work);
+  }
+  async function start(input: Start) {
+    const { operationId, callbacks, sessionDir, prompt, systemPrompt, sessionId, deadline, model, providerOptions, tools = [] } = input;
+    const digest = digestOf(input);
+    const existing = find.get(operationId);
+    if (existing) {
+      if (existing.digest !== digest) throw new ProviderError("conflict", "Remote operation input changed");
+      follow(operationId);
+      return { operationId };
+    }
+    const host = findHost(input.providerId);
+    const boundary = "\n\nExecution environment: Native bash/read/write/edit operate on the remote Pi host. All m_* tools run on the local Chrona host. The two filesystems are separate. Do not pass remote paths as local Chrona paths.";
+    const author = tools.some(tool => tool.name.startsWith("m_author_")) ? "\nFor Chrona module authoring, omit to when calling m_author_template to receive templates inline. Use m_author_write/read/list for source and PLAN.md under the local Author workspace, validate with m_author_validate({input:{path:<workspace>,runTests:true}}), then use m_author_prepare_submission and m_author_submit locally." : "";
+    const run = remoteRun.safeParse({ operationId, contextKey: digestOf(sessionDir), sessionId, deadline, prompt,
+      systemPrompt: `${systemPrompt}${boundary}${author}`, model, providerOptions, tools: tools.map(({ reference: _reference, ...tool }) => tool) });
+    return change(async () => {
+      const current = host && hosts.get(host.slug);
+      const prior = find.get(operationId);
+      if (prior && prior.digest !== digest) throw new ProviderError("conflict", "Remote operation input changed");
+      if (!prior) {
+        insert.run(operationId, host?.slug ?? "", host?.endpoint ?? "", sessionDir, digest);
+        if (!current?.enabled || current.removed || revision(current) !== input.configurationRevision || input.images?.length) {
+          checkpoint.run(0, JSON.stringify({ outcome: "unavailable", sessionId: null, error: "Remote host configuration changed or the input is unsupported" }), null, operationId);
+        } else if (!run.success) {
+          checkpoint.run(0, JSON.stringify({ outcome: "unavailable", sessionId: null, error: "Run exceeds the remote provider protocol limits" }), null, operationId);
+        } else live.set(operationId, { callbacks, tools, run: run.data });
+      }
+      follow(operationId);
+      return { operationId };
+    });
+  }
+  async function inspect(input: z.infer<typeof inspectInput>) {
+    const host = findHost(input.providerId);
+    if (input.query !== "models" || input.version !== 1 || input.operationId || !host?.enabled || host.removed || revision(host) !== input.configurationRevision) {
+      throw new ProviderError("conflict", "Remote model catalog configuration changed or is unavailable");
+    }
+    const { cursor } = z.strictObject({ cursor: z.string().min(1).max(600).optional() }).parse(input.args);
+    const data = await modelCache.read(
+      revision(host), cursor,
+      async rawCursor => {
+        const { remote, token } = await client(host);
+        return redactTranscript(await remote.models(rawCursor), [token]);
+      },
+      error => log("models_unavailable", error),
+    );
+    return { query: "models", version: 1, data };
+  }
+  function transcript(input: z.infer<typeof transcriptInput>) {
+    const store = openTranscriptStore(input.sessionDir);
+    try {
+      if (input.page) return store.page(input.limit, input.cursor);
+      const partial = input.runId ? live.get(input.runId)?.partial : undefined;
+      if (!partial || !input.runId) return store.tail(input.limit);
+      const tail = input.limit > 1 ? store.tail(input.limit - 1) : [];
+      return [...tail, { id: input.runId, at: new Date().toISOString(), kind: "text" as const, text: partial.slice(0, 24_000), partial: true as const }];
+    } finally { store.close(); }
+  }
+  return {
+    async activate() { registrationDirty = true; await change(sync); },
+    resume() { for (const row of open.all()) follow(row.operationId); },
+    async refresh() { if (registrationDirty) await change(() => sync()); },
+    async stop() { stopping.abort(); await Promise.all([...following.values(), ...executingTools.values()]); db.close(); },
+    async handle(name: keyof typeof endpoints, raw: unknown) {
+      const schema = endpoints[name];
+      if (!schema) throw new ProviderError("not_found", "Remote provider tool not found");
+      const input = schema.input.parse(raw);
+      if (name === "hosts") {
+        const values = await credentials();
+        return Promise.all(hosts.list().filter(host => !host.removed).map(host => view(host, values)));
+      }
+      if (name === "save-host" || name === "remove-host") return change(async () => {
+        const host = name === "save-host" ? hosts.put(endpoints["save-host"].input.parse(raw)) : hosts.remove(endpoints["remove-host"].input.parse(raw).slug);
+        registrationDirty = true;
+        await sync(name === "save-host" ? providerId(host) : undefined);
+        return view(host);
+      });
+      if (name === "test-host") return health(hosts.get(endpoints["test-host"].input.parse(raw).slug), true);
+      if (name === "health") return health(findHost(endpoints.health.input.parse(raw).providerId));
+      if (name === "inspect") return inspect(inspectInput.parse(raw));
+      if (name === "start") return start(startInput.parse(raw));
+      if (name === "transcript") return transcript(transcriptInput.parse(raw));
+      const row = operation((input as { operationId: string }).operationId);
+      if (name === "status") { follow(row.operationId); return { operationId: row.operationId, outcome: row.outcome ? remoteOutcome.parse(JSON.parse(row.outcome)) : null, failure: false }; }
+      if (name === "release") {
+        if (row.outcome) clearToolCalls.run(row.operationId);
+        if (row.outcome && row.dispatched) {
+          try { await (await client(row)).remote.release(row.operationId); }
+          catch (error) { log("remote_release_failed", error); }
+        }
+        return { released: true };
+      }
+      if (name === "abort") {
+        if (row.outcome) return { requested: true };
+        stopRequest.run(row.operationId);
+        wakeFollow(row.operationId);
+        if (!row.dispatched) {
+          await settleLocally(row, { outcome: "failed", sessionId: null, error: "Remote operation cancelled before dispatch" });
+          return { requested: true };
+        }
+      }
+      try {
+        const { remote } = await client(row);
+        const reply = name === "inject" ? await remote.inject(row.operationId, inject.parse(raw).message) : await remote.abort(row.operationId);
+        wakeFollow(row.operationId);
+        return reply;
+      } catch { throw new ProviderError("unknown", "Remote control could not be confirmed"); }
+    },
+  };
+}

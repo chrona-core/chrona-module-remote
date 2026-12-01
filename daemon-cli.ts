@@ -1,0 +1,79 @@
+import { parseArgs } from "node:util";
+import { mkdir, realpath, writeFile, readFile } from "node:fs/promises";
+import { resolve, join } from "node:path";
+import { createHash } from "node:crypto";
+import { createPiDriver } from "../chrona-provider-kit/src/drivers/pi";
+import { createRemoteDaemon } from "../chrona-provider-kit/src/transport/remote-daemon";
+
+declare const DAEMON_GUARDIAN: string;
+declare const DAEMON_GUARDIAN_TARGET: string;
+declare const DAEMON_GUARDIAN_SOURCE: string;
+declare const DAEMON_TOOL_EXTENSION: string;
+
+async function embeddedAsset(directory: string, extension: string, bytes: Buffer, mode: number) {
+  const hash = createHash("sha256").update(bytes).digest("hex");
+  const path = join(directory, `${hash}.${extension}`);
+  try { await writeFile(path, bytes, { mode, flag: "wx" }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !(await readFile(path)).equals(bytes)) throw error;
+  }
+  return path;
+}
+
+async function resolveGuardian(resources: string, explicit?: string) {
+  const override = explicit ?? process.env.CHRONA_PROCESS_HELPER;
+  if (override) return realpath(override);
+  const currentTarget = `${process.platform}-${process.arch}`;
+  if (DAEMON_GUARDIAN && DAEMON_GUARDIAN_TARGET === currentTarget) {
+    return embeddedAsset(resources, process.platform === "win32" ? "exe" : "bin", Buffer.from(DAEMON_GUARDIAN, "base64"), 0o700);
+  }
+  if ((process.platform === "linux" || process.platform === "darwin") && DAEMON_GUARDIAN_SOURCE) {
+    const sourceHash = createHash("sha256").update(DAEMON_GUARDIAN_SOURCE).digest("hex");
+    const output = join(resources, `guardian-${currentTarget}-${sourceHash}.bin`);
+    try { return await realpath(output); } catch {}
+    const src = await embeddedAsset(resources, "c", Buffer.from(DAEMON_GUARDIAN_SOURCE), 0o600);
+    const compiler = process.env.CC ?? Bun.which("cc") ?? Bun.which("clang") ?? Bun.which("gcc");
+    if (!compiler) throw new Error(`Embedded guardian targets ${DAEMON_GUARDIAN_TARGET}, and no C compiler was found for ${currentTarget}; set --guardian or CHRONA_PROCESS_HELPER`);
+    const result = Bun.spawnSync([compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", src, "-o", output]);
+    if (result.exitCode !== 0) throw new Error(`Guardian compile failed on ${currentTarget}: ${result.stderr.toString()}`);
+    return output;
+  }
+  throw new Error(`No process guardian available for ${currentTarget}; set --guardian or CHRONA_PROCESS_HELPER`);
+}
+
+export async function main(args = process.argv.slice(2)) {
+  const { values } = parseArgs({ args, options: {
+    listen: { type: "string", default: "127.0.0.1:7821" }, workspace: { type: "string" },
+    "pi-profile": { type: "string" }, "tls-cert": { type: "string" }, "tls-key": { type: "string" },
+    pi: { type: "string" }, "pi-version": { type: "string", default: "1.5.2" }, guardian: { type: "string" },
+  } });
+  const token = process.env.CHRONA_REMOTE_TOKEN;
+  if (!token || /\s/.test(token) || !values.workspace) throw new Error("Set CHRONA_REMOTE_TOKEN and --workspace");
+  const endpoint = /^(\[[^\]]+\]|[^:]+):(\d{1,5})$/.exec(values.listen);
+  if (!endpoint || Number(endpoint[2]) > 65_535) throw new Error("--listen requires host:port");
+  const command = values.pi ? await realpath(values.pi) : Bun.which("pi");
+  if (!command) throw new Error("Pi executable not found; set --pi");
+  const root = resolve(values.workspace);
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const workspace = await realpath(root), state = join(workspace, ".remote-agent-daemon");
+  const receipts = join(state, "receipts"), resources = join(state, "resources");
+  await mkdir(receipts, { recursive: true, mode: 0o700 });
+  await mkdir(resources, { recursive: true, mode: 0o700 });
+  const processHelper = await resolveGuardian(resources, values.guardian);
+  const chronaExtension = await embeddedAsset(resources, "mjs", Buffer.from(DAEMON_TOOL_EXTENSION), 0o600);
+  const agentDir = values["pi-profile"] ? await realpath(values["pi-profile"]) : undefined;
+  const driver = createPiDriver({ workspace, receipts, options: { command, agentDir, expectedVersion: values["pi-version"], chronaExtension, processHelper, workspaceRoot: workspace } });
+  const daemon = createRemoteDaemon({ driver, token, journal: join(state, "operations.sqlite") });
+  const listenHost = endpoint[1].replace(/^\[|\]$/g, "");
+  const cert = values["tls-cert"], key = values["tls-key"];
+  if (Boolean(cert) !== Boolean(key) || !cert && !["127.0.0.1", "::1", "localhost"].includes(listenHost)) {
+    throw new Error("Set --tls-cert and --tls-key for a non-loopback listener");
+  }
+  const server = Bun.serve({ hostname: listenHost, port: Number(endpoint[2]),
+    ...(cert && key ? { tls: { cert: Bun.file(cert), key: Bun.file(key) } } : {}),
+    maxRequestBodySize: daemon.maxBody, fetch: daemon.fetch });
+  console.log(JSON.stringify({ event: "listening", url: server.url.origin }));
+  return server;
+}
+
+if (import.meta.main) await main();

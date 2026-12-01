@@ -1,0 +1,5 @@
+{
+  "compilerOptions": { "target": "ESNext", "module": "Preserve", "moduleResolution": "Bundler", "jsx": "react-jsx", "strict": true, "skipLibCheck": true, "noEmit": true, "types": ["bun-types"] },
+  "include": ["*.ts", "*.tsx"],
+  "exclude": ["dist", "index.ts", "test-entry.ts", "chat.integration.test.ts"]
+}

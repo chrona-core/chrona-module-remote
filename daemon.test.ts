@@ -1,0 +1,157 @@
+import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { digestOf, eventFrame, type RemoteRun, type ToolResult } from "../chrona-provider-kit/src";
+
+const token = "fake-daemon-validation-token-53cd";
+const fake = `#!${process.execPath}
+import { createInterface } from 'node:readline';
+import { appendFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+if (process.argv.includes('--version')) { console.log('0.85.0'); process.exit(0); }
+if (process.env.CHRONA_REMOTE_TOKEN) process.exit(8);
+const arg = name => process.argv[process.argv.indexOf(name) + 1];
+const id = process.argv.includes('--session-id') ? arg('--session-id') : 'models';
+const file = join(arg('--session-dir'), id + '.jsonl');
+const model = { provider: 'test', id: 'fixture', name: 'Fixture' };
+const emit = event => console.log(JSON.stringify(event));
+const reply = (c, data = {}) => emit({ type: 'response', id: c.id, command: c.type, success: true, data });
+const extension = process.argv.includes('-e') ? arg('-e') : null;
+const tools = new Map();
+if (extension && process.env.CHRONA_TOOL_CHANNEL) await (await import(extension)).default({ registerTool(tool) { tools.set(tool.name, tool); } });
+let streaming = false, hanging = false;
+const input = createInterface({ input: process.stdin });
+input.on('close', () => { if (hanging) setInterval(() => {}, 1000); });
+for await (const line of input) {
+  const c = JSON.parse(line);
+  if (c.type === 'get_state') reply(c, { sessionId: id, model, thinkingLevel: 'low', isStreaming: streaming, pendingMessageCount: 0 });
+  else if (c.type === 'get_commands') reply(c, { commands: [] });
+  else if (c.type === 'get_session_stats') reply(c, { tokens: { total: 0 } });
+  else if (c.type === 'get_available_models') reply(c, { models: [model] });
+  else if (c.type === 'get_available_thinking_levels') reply(c, { levels: ['low', 'high'] });
+  else if (c.type === 'prompt' && c.streamingBehavior) { reply(c); }
+  else if (c.type === 'prompt') {
+    reply(c); streaming = true; emit({ type: 'agent_start' });
+    if (c.message === 'hang') { hanging = true; process.on('SIGTERM', () => {}); continue; }
+    const resumed = existsSync(file);
+    if (!resumed) appendFileSync(file, JSON.stringify({ type: 'session', version: 3, id, cwd: process.cwd() }) + '\\n');
+    void (async () => {
+      if (c.message === 'many') {
+        for (let i = 1; i <= 320; i++) {
+          const message = { role: 'assistant', content: [{ type: 'text', text: 'step-' + i }] };
+          appendFileSync(file, JSON.stringify({ type: 'message', timestamp: new Date().toISOString(), message }) + '\\n');
+        }
+        emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'step-320' }] } });
+        streaming = false; emit({ type: 'agent_end' }); emit({ type: 'agent_settled' });
+        return;
+      }
+      const output = tools.has('m_fixture_echo') ? await tools.get('m_fixture_echo').execute('call-1', { value: 'ping' }) : null;
+      const text = (resumed ? 'resumed ' : 'started ') + (output?.content[0].text ?? c.message);
+      emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: text } });
+      await Bun.sleep(30);
+      const message = { role: 'assistant', content: [{ type: 'text', text }] };
+      appendFileSync(file, JSON.stringify({ type: 'message', timestamp: new Date().toISOString(), message }) + '\\n');
+      emit({ type: 'message_end', message }); streaming = false; emit({ type: 'agent_end' }); emit({ type: 'agent_settled' });
+    })();
+  } else reply(c);
+}
+`;
+
+async function until<T>(read: () => Promise<T | undefined>): Promise<T> {
+  for (let attempt = 0; attempt < 150; attempt++) {
+    const result = await read();
+    if (result !== undefined) return result;
+    await Bun.sleep(25);
+  }
+  throw new Error("Daemon did not reach the expected state");
+}
+
+test("bundled daemon authenticates, streams Pi, resumes, bridges tools and reconciles stop evidence", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "chrona-remote-daemon-test-"));
+  const command = join(directory, "pi"), profile = join(directory, "profile"), workspace = join(directory, "workspace");
+  await mkdir(profile);
+  await writeFile(command, fake, { mode: 0o700 });
+  const launch = async () => {
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "dist", "module", "daemon.js"), "--listen", "127.0.0.1:0", "--workspace", workspace,
+      "--pi-profile", profile, "--pi", command, "--pi-version", "0.85.0"], { env: { PATH: process.env.PATH, HOME: directory, CHRONA_REMOTE_TOKEN: token }, stdout: "pipe", stderr: "inherit" });
+    try {
+      const reader = child.stdout.getReader();
+      const address = await reader.read();
+      if (address.done) throw new Error(`Daemon exited with ${await child.exited}`);
+      const url = JSON.parse(new TextDecoder().decode(address.value)).url as string;
+      const request = (path: string, body?: unknown, auth = true) => fetch(`${url}/v1/${path}`, { method: body ? "POST" : "GET",
+        headers: auth ? { Authorization: `Bearer ${token}` } : {}, body: body ? JSON.stringify(body) : undefined });
+      return { child, request };
+    } catch (error) { child.kill(); throw error; }
+  };
+  let daemon = await launch();
+  const start = (operationId: string, extra: Partial<RemoteRun> = {}) => {
+    const run: RemoteRun = { operationId, contextKey: "a".repeat(64), deadline: null, sessionId: null, prompt: "hello", systemPrompt: "", tools: [], ...extra };
+    return daemon.request("operations/start", { run, digest: digestOf(run) });
+  };
+  const status = async (id: string) => {
+    const response = await daemon.request(`operations/${id}/status`);
+    if (!response.ok) throw new Error(`Status returned ${response.status}`);
+    return await response.json() as { outcome: { outcome: string; sessionId: string; error: string | null } | null };
+  };
+  const events = async (id: string) => {
+    const collected = [];
+    let after = 0;
+    for (;;) {
+      const page = (await (await daemon.request(`operations/${id}/events?afterSeq=${after}`)).text()).split("\n")
+        .filter(line => line.startsWith("data: ")).map(line => eventFrame.parse(JSON.parse(line.slice(6))));
+      if (!page.length) return collected;
+      for (const frame of page) { collected.push(frame.event); after = frame.seq; }
+    }
+  };
+  try {
+    expect((await daemon.request("health", undefined, false)).status).toBe(401);
+    expect(await (await daemon.request("health")).json()).toMatchObject({ available: true });
+    expect(await (await daemon.request("models")).json()).toMatchObject({ models: [{ id: "test/fixture", effort: { options: ["low", "high"] } }] });
+    expect((await start("turn-1", { tools: [{ name: "m_fixture_echo", description: "echo", parameters: { type: "object" } }] })).status).toBe(200);
+    const call = await until(async () => (await events("turn-1")).find(event => event.kind === "tool_call"));
+    expect(call).toMatchObject({ key: "call-1", name: "m_fixture_echo", args: { value: "ping" } });
+    const result: ToolResult = { output: "pong" };
+    expect((await daemon.request("operations/turn-1/tool-result", { callId: call.callId, result })).status).toBe(200);
+    const first = await until(async () => (await status("turn-1")).outcome ?? undefined);
+    expect(first.outcome).toBe("finished");
+    expect(await events("turn-1")).toContainEqual(expect.objectContaining({ kind: "live_partial", text: 'started "pong"' }));
+    expect(await events("turn-1")).toContainEqual(expect.objectContaining({ kind: "transcript_item", item: expect.objectContaining({ text: 'started "pong"' }) }));
+    expect((await start("turn-2", { sessionId: first.sessionId })).status).toBe(200);
+    expect((await until(async () => (await status("turn-2")).outcome ?? undefined)).outcome).toBe("finished");
+    expect(await events("turn-2")).toContainEqual(expect.objectContaining({ kind: "transcript_item", item: expect.objectContaining({ text: "resumed hello" }) }));
+    expect((await start("turn-many", { sessionId: first.sessionId, prompt: "many" })).status).toBe(200);
+    expect((await until(async () => (await status("turn-many")).outcome ?? undefined)).outcome).toBe("finished");
+    const manyEvents = await events("turn-many");
+    expect(manyEvents.filter(event => event.kind === "transcript_item")).toHaveLength(320);
+    expect(JSON.stringify(manyEvents)).not.toContain("[Pi transcript gap]");
+    expect((await start("timed", { prompt: "hang", deadline: new Date(Date.now() + 500).toISOString() })).status).toBe(200);
+    expect((await until(async () => (await status("timed")).outcome ?? undefined)).outcome).toBe("timed_out");
+    expect((await start("aborted", { prompt: "hang" })).status).toBe(200);
+    await until(async () => (await daemon.request("operations/aborted/inject", { message: "steer" })).ok ? true : undefined);
+    expect((await daemon.request("operations/aborted/abort", {})).status).toBe(200);
+    expect((await until(async () => (await status("aborted")).outcome ?? undefined)).outcome).toBe("failed");
+    expect((await start("restart", { prompt: "hang" })).status).toBe(200);
+    await until(async () => (await daemon.request("operations/restart/inject", { message: "steer" })).ok ? true : undefined);
+    daemon.child.kill("SIGKILL");
+    await daemon.child.exited;
+    const journal = new Database(join(workspace, ".remote-agent-daemon", "operations.sqlite"));
+    const interrupted: RemoteRun = { operationId: "before-guardian", contextKey: "a".repeat(64), deadline: null, sessionId: null, prompt: "hello", systemPrompt: "", tools: [] };
+    journal.query("INSERT INTO operations (id, digest, launched) VALUES (?, ?, 1)").run(interrupted.operationId, digestOf(interrupted));
+    journal.close();
+    daemon = await launch();
+    expect((await status("before-guardian")).outcome?.error).toBe("Daemon restarted before Pi launched");
+    expect((await start("before-guardian")).status).toBe(200);
+    expect((await status("before-guardian")).outcome?.error).toBe("Daemon restarted before Pi launched");
+    const recovered = await until(async () => (await status("restart")).outcome ?? undefined);
+    expect(recovered.error).toContain("descendants are confirmed stopped");
+    expect((await start("restart", { prompt: "hang" })).status).toBe(200);
+    expect((await status("restart")).outcome).toEqual(recovered);
+  } finally {
+    daemon.child.kill();
+    await daemon.child.exited;
+    await (await import("node:fs/promises")).rm(directory, { recursive: true, force: true });
+  }
+}, 15_000);
