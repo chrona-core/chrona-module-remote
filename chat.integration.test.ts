@@ -117,7 +117,7 @@ async function verifyInWeb(ports: StewardPorts, workspaceId: string, remoteId: s
     await page.waitForSelector(".chat-model-button", { timeout: 8000 });
     await page.click(".chat-model-button");
     await page.waitForSelector('[role=option]:not([aria-disabled="true"])', { timeout: 8000 });
-    expect(await page.$$eval('[role=option][aria-disabled="true"]', options => options.length)).toBeGreaterThan(0);
+    expect(await page.$$eval('.ui-picker-group-label', labels => labels.some(label => label.textContent?.includes('Offline')))).toBe(true);
     for (const [width, height] of [[1440, 900], [1024, 768], [390, 844]]) {
       await page.setViewport({ width, height });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -130,11 +130,13 @@ async function verifyInWeb(ports: StewardPorts, workspaceId: string, remoteId: s
     };
     await page.waitForSelector('.chat-welcome button[aria-label="Choose working directory"]', { timeout: 5000 });
     await page.click('.chat-welcome button[aria-label="Choose working directory"]');
+    await page.waitForSelector('[role="dialog"] button[aria-label="Enter a path"]:not(:disabled)');
+    await page.click('[role="dialog"] button[aria-label="Enter a path"]');
     await page.waitForSelector('[role="dialog"] input[aria-label="Directory path"]:not(:disabled)');
     await page.$eval<HTMLInputElement>('[role="dialog"] input[aria-label="Directory path"]', input => { input.focus(); input.select(); });
     await page.keyboard.type(projectPath);
     await button('Go');
-    await page.waitForFunction(() => [...document.querySelectorAll('[role="dialog"] small')].some(item => item.textContent?.includes('No subdirectories')), { timeout: 5000 });
+    await page.waitForFunction(path => document.querySelector('[role="dialog"] .ui-picker-target')?.textContent === path, { timeout: 5000 }, projectPath);
     expect(await page.$eval('nav[aria-label="Directory path"] [aria-current="location"]', item => item.getAttribute('title'))).toBe(projectPath);
     await button('Select this directory');
     await page.type('textarea', 'browser remote project');
