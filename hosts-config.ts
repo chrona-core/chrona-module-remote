@@ -6,8 +6,7 @@ export const secretName = "remote_provider_tokens";
 export const slug = z.string().regex(/^[a-z][a-z0-9_]{0,39}$/);
 const endpoint = z.url().refine(value => {
   const url = new URL(value);
-  const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
-  return (url.protocol === "https:" || local && url.protocol === "http:") && !url.username && !url.password && !url.search && !url.hash;
+  return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password && !url.search && !url.hash;
 }).transform(value => new URL(value).href.replace(/\/+$/, ""));
 export const hostInput = z.strictObject({ slug, name: z.string().trim().min(1).max(100), endpoint, enabled: z.boolean() });
 export const hostView = z.strictObject({ slug, name: z.string(), endpoint: z.string(), enabled: z.boolean(), tokenConfigured: z.boolean() });

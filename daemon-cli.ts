@@ -70,9 +70,7 @@ export async function main(args = process.argv.slice(2)) {
   const daemon = createRemoteDaemon({ driver, token, directories, journal: join(state, "operations.sqlite") });
   const listenHost = endpoint[1].replace(/^\[|\]$/g, "");
   const cert = values["tls-cert"], key = values["tls-key"];
-  if (Boolean(cert) !== Boolean(key) || !cert && !["127.0.0.1", "::1", "localhost"].includes(listenHost)) {
-    throw new Error("Set --tls-cert and --tls-key for a non-loopback listener");
-  }
+  if (Boolean(cert) !== Boolean(key)) throw new Error("Set both --tls-cert and --tls-key to enable TLS");
   const server = Bun.serve({ hostname: listenHost, port: Number(endpoint[2]),
     ...(cert && key ? { tls: { cert: Bun.file(cert), key: Bun.file(key) } } : {}),
     maxRequestBodySize: daemon.maxBody, fetch: daemon.fetch });
