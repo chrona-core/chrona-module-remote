@@ -277,7 +277,18 @@ test("Chat through the built remote module supports multiple hosts, confirmation
     for (const [slug, endpoint] of [["online", http.url.origin], ["offline", "http://127.0.0.1:1"], ["missing", http.url.origin]]) {
       await callSync(ports, owner, { moduleId: remote.id, tool: "save-host" }, { slug, endpoint, name: slug, enabled: true });
     }
-    const catalog = (await callSync(ports, origin, "agent.providers", {})).output;
+    const missingHost = { slug: "missing", endpoint: http.url.origin, name: "missing", enabled: true };
+    await callSync(ports, owner, { moduleId: remote.id, tool: "settings" }, { action: "delete-item", collection: "hosts", itemKey: missingHost.slug });
+    const removed = (await callSync(ports, origin, "agent.providers", {})).output as { items: { id: string; available: boolean; inspections?: { query: string }[] }[] };
+    const removedProvider = removed.items.find(({ id }) => id === "remote-missing-pi");
+    expect(removedProvider?.available).toBe(false);
+    expect(removedProvider?.inspections?.some(({ query }) => query === "directories") ?? false).toBe(false);
+    const offlineProvider = removed.items.find(({ id }) => id === "remote-offline-pi");
+    expect(offlineProvider?.available).toBe(false);
+    expect(offlineProvider?.inspections).toContainEqual({ query: "directories", scope: "provider", version: 1 });
+    await callSync(ports, owner, { moduleId: remote.id, tool: "save-host" }, missingHost);
+    const catalog = (await callSync(ports, origin, "agent.providers", {})).output as typeof removed;
+    expect(catalog.items.find(({ id }) => id === "remote-missing-pi")?.inspections).toContainEqual({ query: "directories", scope: "provider", version: 1 });
     expect(catalog).toMatchObject({ items: expect.arrayContaining([{ id: "remote-missing-pi", available: false }, { id: "remote-offline-pi", available: false }, { id: "remote-online-pi", available: true }].map(item => expect.objectContaining(item))) });
     expect((await callSync(ports, origin, "agent.inspect", { providerId: "remote-online-pi", query: "environment", version: 1 })).output)
       .toMatchObject({ data: { locality: "remote", hostId: "online", driver: "pi", defaultCwd: dataDir } });

@@ -8,7 +8,7 @@ import {
    redact, redactTranscript, remoteOutcome, remoteRun, runtimeBridge, syncProviders,
   type RemoteEvent, type RemoteRun, type RuntimeCall, type ToolResult,
 } from "../chrona-provider-kit/src";
-import { directoryArgs } from "../chrona-provider-kit/src/transport/remote-protocol";
+import { directoryArgs, fileReadArgs } from "../chrona-provider-kit/src/transport/remote-protocol";
 import { openHosts, providerId, revision, secretName, type Host } from "./hosts-config";
 import { endpoints, inject, inspectInput, settingsInput, startInput, transcriptInput } from "./schema";
 
@@ -30,8 +30,8 @@ const wait = (delay: number, signal: AbortSignal) => new Promise<void>(resolve =
 function declaration(host: Host): AgentProviderRegistration {
   return { id: providerId(host), name: `${host.name.slice(0, 95)} · Pi`, protocolVersion: 1,
     capabilities: { conversation: true, completion: false, native: false, images: false, interactions: false, resume: true, liveTranscript: true },
-    endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", inspect: "inspect" },
-    inspections: ["models", "environment", "directories"].map(query => ({ query, scope: "provider", version: 1 })), configuration: { tool: "settings", revision: revision(host) },
+    endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", ...(host.removed ? {} : { inspect: "inspect" }) },
+    inspections: host.removed ? undefined : ["models", "environment", "directories", "file"].map(query => ({ query, scope: "provider", version: 1 })), configuration: { tool: "settings", revision: revision(host) },
   };
 }
 
@@ -322,6 +322,11 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       const { remote, token } = await client(host);
       return { query: input.query, version: 1, data: redactTranscript(await remote.directories(args), [token]) };
     }
+    if (input.query === "file") {
+      const { remote, token } = await client(host);
+      const file = await remote.file(fileReadArgs.parse(input.args));
+      return { query: input.query, version: 1, data: file.encoding === "utf8" ? redactTranscript(file, [token]) : file };
+    }
     if (input.query !== "models") throw new ProviderError("invalid", "Unsupported remote provider inspection");
     const { cursor } = z.strictObject({ cursor: z.string().min(1).max(600).optional() }).parse(input.args);
     const data = await modelCache.read(
@@ -353,7 +358,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
         { key: "slug", kind: "string", label: "主机标识", required: true, immutableOnEdit: true },
         { key: "name", kind: "string", label: "显示名称", required: true },
         { key: "endpoint", kind: "string", label: "服务地址", required: true, placeholder: "https://host.example" },
-        { key: "enabled", kind: "boolean", label: "启用" },
+        { key: "enabled", kind: "boolean", label: "启用", defaultValue: true },
       ],
       secretBinding: { secretName, fieldFromItemKey: true, inputLabel: "Bearer Token", requiredOnCreate: true },
       rowAction: { id: "test", label: "测试连接" },
