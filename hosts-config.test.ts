@@ -17,7 +17,7 @@ const hostFields = fc.record({
 });
 const validHost = { slug: "fixture", name: "Fixture", endpoint: "http://127.0.0.1:1234", enabled: true };
 
-test("hosts-config normalizes generated inputs and preserves ordering and revisions across SQLite reopen", async () => {
+test("[REMOTE-001] hosts-config normalizes generated inputs and preserves ordering and revisions across SQLite reopen", async () => {
   const directory = await mkdtemp(join(tmpdir(), "chrona-remote-hosts-test-"));
   try {
     await fc.assert(fc.asyncProperty(fc.uniqueArray(hostFields, { selector: host => host.slug, minLength: 2, maxLength: 8 }), async raw => {
@@ -47,7 +47,7 @@ test("hosts-config normalizes generated inputs and preserves ordering and revisi
   }
 });
 
-test("hosts-config rejects generated malformed inputs and leaves the saved configuration intact", () => {
+test("[REMOTE-001] hosts-config rejects generated malformed inputs and leaves the saved configuration intact", () => {
   const hosts = openHosts(":memory:", () => false);
   const saved = hosts.put(validHost);
   fc.assert(fc.property(slugs, fc.oneof(
@@ -65,7 +65,7 @@ test("hosts-config rejects generated malformed inputs and leaves the saved confi
   }));
 });
 
-test("hosts-config protects an active host and recovers a capacity slot after removal", () => {
+test("[REMOTE-001] hosts-config protects an active host and recovers a capacity slot after removal", () => {
   let active = true;
   const hosts = openHosts(":memory:", slug => slug === validHost.slug && active);
   expect(hosts.get(validHost.slug)).toBeUndefined();

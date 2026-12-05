@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,7 +17,8 @@ const remoteCapabilities = { conversation: true, completion: false, native: fals
 const host = { slug: "fixture_node", name: "Fixture node", enabled: true };
 const providerId = "remote-fixture-node-pi";
 
-async function createFixture(serve: (request: Request, url: URL) => Response | Promise<Response>) {
+async function createFixture(serve: (request: Request, url: URL) => Response | Promise<Response>, onRegister?: (registration: AgentProviderRegistration) => void,
+  onTool?: (args: Record<string, unknown>) => Promise<unknown>, onHook?: (args: Record<string, unknown>) => unknown) {
   await using cleanup = new AsyncDisposableStack();
   const data = await mkdtemp(join(tmpdir(), "chrona-remote-application-test-"));
   cleanup.defer(() => rm(data, { recursive: true, force: true }));
@@ -30,22 +31,42 @@ async function createFixture(serve: (request: Request, url: URL) => Response | P
     return serve(request, url);
   } });
   cleanup.defer(() => server.stop(true));
-  const app = createRemoteApplication(data, async (target, args) => {
+  let credentialGate: { started: PromiseWithResolvers<void>; proceed: PromiseWithResolvers<void> } | undefined;
+  const openApplication = () => createRemoteApplication(data, async (target, args) => {
     if (target === "agent.register") {
       const registration = agentProviderRegisterInput.parse(args);
+      onRegister?.(registration);
       registrations.set(registration.id, registration);
       return {};
     }
+    if (target === "runtime-callback.event") return {};
+    if (target === "runtime-callback.before-agent-start" && onHook) return onHook(args);
+    if (target === "tool-delegation.invoke" && onTool) return onTool(args);
     if (target === "secrets.get") {
       expect(args).toEqual({ name: "remote_provider_tokens" });
+      if (credentialGate) {
+        const { started, proceed } = credentialGate;
+        credentialGate = undefined;
+        started.resolve();
+        await proceed.promise;
+      }
       return { value: { [host.slug]: token, disabled: token } };
     }
     throw new Error(`Unexpected runtime call: ${JSON.stringify(target)}`);
   });
+  let app = openApplication();
   cleanup.defer(() => app.stop());
   const resources = cleanup.move();
   return {
     data, registrations, requests, endpoint: server.url.origin,
+    stopDaemon: () => server.stop(true),
+    activate: () => app.activate(), refresh: () => app.refresh(),
+    async restart() { await app.stop(); app = openApplication(); app.resume(); },
+    holdCredentials() {
+      const started = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
+      credentialGate = { started, proceed };
+      return { started: started.promise, release: proceed.resolve };
+    },
     async handle<Name extends keyof typeof endpoints>(name: Name, raw: unknown) {
       const output = await app.handle(name, raw);
       return endpoints[name].output.parse(output) as z.output<(typeof endpoints)[Name]["output"]>;
@@ -54,7 +75,7 @@ async function createFixture(serve: (request: Request, url: URL) => Response | P
   };
 }
 
-test("application settings sort hosts, publish defaults and restore a removed provider under the same ID", async () => {
+test("[REMOTE-001] [REMOTE-002] [REMOTE-004] application settings sort hosts, publish defaults and restore a removed provider under the same ID", async () => {
   await using fixture = await createFixture((_request, url) => {
     if (url.pathname === "/v1/health") return Response.json(daemonHealth);
     if (url.pathname === "/v1/models") return Response.json(modelPage);
@@ -75,9 +96,11 @@ test("application settings sort hosts, publish defaults and restore a removed pr
   await handle("save-host", noCredential);
   expect(await handle("save-host", { ...node, endpoint: `${endpoint}///` })).toEqual({ ...node, tokenConfigured: true });
   await handle("settings", { action: "upsert-item", collection: "hosts", item: disabled });
-  expect(await handle("hosts", {})).toEqual([
+  const hosts = await handle("hosts", {});
+  expect(hosts).toEqual([
     { ...disabled, tokenConfigured: true }, { ...node, tokenConfigured: true }, { ...noCredential, tokenConfigured: false },
   ]);
+  expect(JSON.stringify(hosts)).not.toContain(token);
   const original = registrations.get(providerId)!;
   expect(original).toMatchObject({ name: "Fixture node · Pi", protocolVersion: 1, capabilities: remoteCapabilities,
     endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", inspect: "inspect" },
@@ -85,6 +108,9 @@ test("application settings sort hosts, publish defaults and restore a removed pr
     configuration: { tool: "settings" },
   });
   expect(original.configuration?.revision).toMatch(/^[0-9a-f]{64}$/);
+  registrations.clear();
+  await fixture.activate();
+  expect(registrations.get(providerId)).toEqual(original);
   const probe = { action: "item-action", collection: "hosts", itemKey: host.slug, actionId: "test" };
   expect(await handle("settings", probe)).toEqual({ ok: true, message: expect.stringMatching(/^连接成功（\d+ ms），当前页 1 个模型$/) });
   expect(await handle("settings", {})).toMatchObject({ values: { hosts: [
@@ -120,6 +146,408 @@ test("application settings sort hosts, publish defaults and restore a removed pr
   await expect(handle("remove-host", { slug: "unknown" })).rejects.toMatchObject({ code: "not_found" });
 });
 
+test("[REMOTE-003] [REMOTE-008] [REMOTE-009] an unconfirmed stop keeps the original host bound until terminal evidence arrives", async () => {
+  const started = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
+  const requests: { path: string; body: unknown }[] = [];
+  const terminal = { outcome: "failed", sessionId: null, error: "Fixture confirmed stop" } as const;
+  let outcome: typeof terminal | null = null;
+  let abortUnavailable = true, injectUnavailable = false;
+  const operation = { operationId: "host-fence" };
+  const base = `/v1/operations/${operation.operationId}`;
+  await using fixture = await createFixture(async (request, url) => {
+    const body = request.method === "POST" ? await request.json() : null;
+    requests.push({ path: url.pathname, body });
+    if (url.pathname === "/v1/health") return Response.json(daemonHealth);
+    if (url.pathname === "/v1/operations/start") { started.resolve(); return Response.json(operation); }
+    if (url.pathname === `${base}/inject`) return injectUnavailable ? new Response(null, { status: 503 }) : Response.json({ accepted: true });
+    if (url.pathname === `${base}/abort`) {
+      if (abortUnavailable) return new Response(null, { status: 503 });
+      stopped.resolve();
+      return Response.json({ requested: true });
+    }
+    if (url.pathname === `${base}/status`) return Response.json({ ...operation, outcome, failure: false });
+    if (url.pathname === `${base}/events`) {
+      if (!outcome) await Bun.sleep(100);
+      return new Response(outcome ? `data: ${JSON.stringify({ seq: 1, event: { kind: "settled", outcome } })}\n\n` : "", { headers: { "content-type": "text/event-stream" } });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const { handle, registrations } = fixture;
+  const node = { ...host, endpoint: fixture.endpoint };
+  await handle("save-host", node);
+  const input = { ...operation, callbacks: crypto.randomUUID(), providerId, configurationRevision: registrations.get(providerId)!.configuration!.revision,
+    runId: "fenced-run", lane: "foreground", cwd: fixture.data, sessionDir: join(fixture.data, "fenced-session"), sessionId: null,
+    prompt: "fixture", systemPrompt: "fixture", resources: "configured", deadline: null };
+  expect(await handle("start", input)).toEqual(operation);
+  await started.promise;
+  const message = { ...operation, message: "Follow up on the original session" };
+  expect(await handle("inject", message)).toEqual({ accepted: true });
+  expect(requests).toContainEqual({ path: `${base}/inject`, body: { message: message.message } });
+  injectUnavailable = true;
+  await expect(handle("inject", message)).rejects.toMatchObject({ code: "unknown" });
+  await expect(handle("abort", operation)).rejects.toMatchObject({ code: "unknown" });
+  const replacement = `${fixture.endpoint}/replacement`;
+  await expect(handle("save-host", { ...node, endpoint: replacement })).rejects.toMatchObject({ code: "conflict" });
+  await expect(handle("remove-host", { slug: host.slug })).rejects.toMatchObject({ code: "conflict" });
+  expect(await handle("hosts", {})).toEqual([{ ...node, tokenConfigured: true }]);
+  expect(await handle("status", operation)).toEqual({ ...operation, outcome: null, failure: false });
+
+  const disabled = { ...node, enabled: false };
+  await handle("save-host", disabled);
+  const blocked = { operationId: "disabled-operation" };
+  expect(await handle("start", { ...input, ...blocked, configurationRevision: registrations.get(providerId)!.configuration!.revision })).toEqual(blocked);
+  expect(await handle("status", blocked)).toMatchObject({ ...blocked, outcome: { outcome: "unavailable" } });
+  expect(requests.filter(request => request.path === "/v1/operations/start")).toHaveLength(1);
+  abortUnavailable = false;
+  expect(await handle("abort", operation)).toEqual({ requested: true });
+  await stopped.promise;
+  expect(await handle("status", operation)).toEqual({ ...operation, outcome: null, failure: false });
+  await expect(handle("remove-host", { slug: host.slug })).rejects.toMatchObject({ code: "conflict" });
+  outcome = terminal;
+  const deadline = Date.now() + 3_000;
+  let state = await handle("status", operation);
+  while (!state.outcome && Date.now() < deadline) {
+    await Bun.sleep(25);
+    state = await handle("status", operation);
+  }
+  expect(state).toEqual({ ...operation, outcome: terminal, failure: false });
+  expect(await handle("abort", operation)).toEqual({ requested: true });
+  expect(await handle("save-host", { ...disabled, endpoint: replacement })).toMatchObject({ endpoint: replacement });
+  await handle("remove-host", { slug: host.slug });
+  expect(await handle("hosts", {})).toEqual([]);
+});
+
+test("[REMOTE-009] cancellation while credentials are pending settles before the daemon receives a launch", async () => {
+  await using fixture = await createFixture(() => new Response(null, { status: 500 }));
+  const { handle, registrations, requests } = fixture;
+  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  const operation = { operationId: "cancel-before-dispatch" };
+  const gate = fixture.holdCredentials();
+  try {
+    expect(await handle("start", { ...operation, callbacks: crypto.randomUUID(), providerId, configurationRevision: registrations.get(providerId)!.configuration!.revision,
+      runId: "cancelled-run", lane: "foreground", cwd: fixture.data, sessionDir: join(fixture.data, "cancelled-session"), sessionId: null,
+      prompt: "fixture", systemPrompt: "fixture", resources: "configured", deadline: null })).toEqual(operation);
+    await gate.started;
+    expect(await handle("abort", operation)).toEqual({ requested: true });
+    expect(await handle("status", operation)).toEqual({ ...operation, failure: false,
+      outcome: { outcome: "failed", sessionId: null, error: "Remote operation cancelled before dispatch" } });
+    expect(await handle("abort", operation)).toEqual({ requested: true });
+  } finally { gate.release(); }
+  await fixture.restart();
+  expect(await handle("status", operation)).toMatchObject({ outcome: { outcome: "failed" } });
+  expect(requests).toEqual([]);
+});
+
+test("[REMOTE-005] [REMOTE-010] [REMOTE-015] admitted remote inputs and terminal outcomes survive application restart", async () => {
+  type Outcome = { outcome: "finished" | "failed" | "timed_out" | "unavailable"; sessionId: string | null; error: string | null };
+  const terminal = new Map<string, Outcome>();
+  const dispatched: Array<Record<string, unknown>> = [];
+  const releases: string[] = [];
+  let refuser = "";
+  await using fixture = await createFixture(async (request, url) => {
+    if (url.pathname === "/v1/health") return Response.json(daemonHealth);
+    if (url.pathname === "/v1/operations/start") {
+      const { run } = await request.json();
+      dispatched.push(run);
+      return Response.json({ operationId: run.operationId });
+    }
+    const [, , , id, action] = url.pathname.split("/");
+    const outcome = terminal.get(id!) ?? null;
+    if (action === "status") return Response.json({ operationId: id, outcome, failure: false });
+    if (action === "events") {
+      if (!outcome) await Bun.sleep(30);
+      return new Response(outcome ? `data: ${JSON.stringify({ seq: 1, event: { kind: "settled", outcome } })}\n\n` : "", { headers: { "content-type": "text/event-stream" } });
+    }
+    if (action === "release") {
+      releases.push(id!);
+      return id === refuser ? new Response(null, { status: 503 }) : Response.json({ released: true });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const { handle, registrations } = fixture;
+  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  const tool = { name: "m_fixture_list", description: "fixture", parameters: { type: "object" }, reference: crypto.randomUUID() };
+  const start = { callbacks: crypto.randomUUID(), providerId, configurationRevision: registrations.get(providerId)!.configuration!.revision,
+    runId: "admitted-run", lane: "foreground", cwd: fixture.data, sessionDir: join(fixture.data, "admitted-session"), sessionId: "prior-session",
+    prompt: "fixture", systemPrompt: "fixture", resources: "configured", deadline: null, model: "fixture/a",
+    providerOptions: { remoteCwd: "/remote/selected" }, tools: [tool] };
+  for (const [operationId, patch] of [
+    ["stale-revision", { configurationRevision: "stale" }],
+    ["image-rejected", { images: [{ mime: "image/png", base64: "Zml4dHVyZQ==" }] }],
+    ["remote-limit", { providerOptions: { remoteCwd: "/".repeat(8193) } }],
+  ] as const) {
+    expect(await handle("start", { ...start, ...patch, operationId })).toEqual({ operationId });
+    expect(await handle("status", { operationId })).toMatchObject({ outcome: { outcome: "unavailable" } });
+  }
+  expect(fixture.requests).toEqual([]);
+  for (const value of ["finished", "failed", "timed_out", "unavailable"] as const) {
+    const operation = { operationId: `terminal-${value}` };
+    const outcome = { outcome: value, sessionId: start.sessionId, error: value === "finished" ? null : "Synthetic failure" };
+    expect(await handle("start", { ...start, ...operation })).toEqual(operation);
+    expect(await handle("start", { ...start, ...operation })).toEqual(operation);
+    await expect(handle("start", { ...start, ...operation, model: "fixture/b" })).rejects.toMatchObject({ code: "conflict" });
+    expect(await handle("release", operation)).toEqual({ released: true });
+    expect(releases).not.toContain(operation.operationId);
+    expect(await handle("status", operation)).toMatchObject({ outcome: null });
+    terminal.set(operation.operationId, outcome);
+    const deadline = Date.now() + 2000;
+    while (!(await handle("status", operation)).outcome && Date.now() < deadline) await Bun.sleep(20);
+    expect(await handle("status", operation)).toEqual({ ...operation, failure: false, outcome });
+  }
+  expect(dispatched).toHaveLength(terminal.size);
+  for (const run of dispatched) {
+    expect(run).toMatchObject({ cwd: "/remote/selected", sessionId: start.sessionId, model: start.model,
+      contextKey: expect.stringMatching(/^[a-f0-9]{64}$/), tools: [{ name: tool.name, description: tool.description, parameters: tool.parameters }] });
+    const payload = JSON.stringify(run);
+    for (const privateValue of [tool.reference, start.callbacks, start.cwd, start.sessionDir]) expect(payload).not.toContain(privateValue);
+  }
+  await fixture.restart();
+  refuser = "terminal-failed";
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const [operationId, outcome] of terminal) {
+      expect(await handle("status", { operationId })).toEqual({ operationId, failure: false, outcome });
+      expect(await handle("release", { operationId })).toEqual({ released: true });
+      expect(await handle("status", { operationId })).toEqual({ operationId, failure: false, outcome });
+    }
+    expect(log.mock.calls).toContainEqual([JSON.stringify({ component: "remote", event: "remote_release_failed", error: "Remote daemon returned HTTP 503" })]);
+  } finally { log.mockRestore(); }
+  expect(releases).toEqual([...terminal.keys()]);
+  expect(dispatched).toHaveLength(terminal.size);
+});
+
+test("[REMOTE-006] [REMOTE-010] [REMOTE-011] the original operation recovers a lost start reply and releases only after settlement", async () => {
+  const operation = { operationId: "recovered-operation" };
+  const base = `/v1/operations/${operation.operationId}`;
+  const started = Promise.withResolvers<void>();
+  const delegated = Promise.withResolvers<Record<string, unknown>>();
+  const completeTool = Promise.withResolvers<unknown>();
+  const returnedTool = Promise.withResolvers<unknown>();
+  const startPayloads: unknown[] = [];
+  const eventPages: number[] = [];
+  let disconnect = false, replayOldFrame = false, settled = false;
+  const outcome = { outcome: "finished", sessionId: "original-session", error: null } as const;
+  const text = (id: string) => ({ kind: "text", id, at: "2025-01-01T00:00:00.000Z", text: `Historical ${id}` });
+  const frames = [
+    { kind: "transcript_item", item: text("first") },
+    { kind: "live_partial", text: "Streaming a response" },
+    { kind: "tool_call", name: "m_fixture_list", callId: "original-tool", key: "original-tool-key", args: {} },
+    { kind: "transcript_item", item: text("last") },
+    { kind: "settled", outcome },
+  ];
+  await using fixture = await createFixture(async (request, url) => {
+    if (url.pathname === "/v1/health") return Response.json(daemonHealth);
+    if (url.pathname === "/v1/operations/start") {
+      startPayloads.push(await request.json());
+      if (startPayloads.length === 1) {
+        disconnect = true;
+        started.resolve();
+      }
+      return disconnect ? new Response(null, { status: 503 }) : Response.json(operation);
+    }
+    if (disconnect) return new Response(null, { status: 503 });
+    if (url.pathname === `${base}/status`) return Response.json({ ...operation, outcome: settled ? outcome : null, failure: false });
+    if (url.pathname === `${base}/tool-result`) { returnedTool.resolve(await request.json()); return Response.json({ accepted: true }); }
+    if (url.pathname === `${base}/events`) {
+      const after = Number(url.searchParams.get("afterSeq"));
+      eventPages.push(after);
+      const first = replayOldFrame ? 0 : after;
+      replayOldFrame = false;
+      const data = frames.slice(first, settled ? frames.length : 3).map((event, index) => `data: ${JSON.stringify({ seq: first + index + 1, event })}\n\n`).join("");
+      if (!data) await Bun.sleep(30);
+      return new Response(data, { headers: { "content-type": "text/event-stream" } });
+    }
+    if (url.pathname === `${base}/release`) return Response.json({ released: true });
+    return new Response(null, { status: 404 });
+  }, undefined, async args => { delegated.resolve(args); return completeTool.promise; });
+  const { handle, registrations } = fixture;
+  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  const tool = { name: "m_fixture_list", description: "fixture", parameters: { type: "object" }, reference: crypto.randomUUID() };
+  const start = { ...operation, callbacks: crypto.randomUUID(), providerId, configurationRevision: registrations.get(providerId)!.configuration!.revision,
+    runId: "original-run", lane: "foreground", cwd: fixture.data, sessionDir: join(fixture.data, "original-session"), sessionId: null,
+    prompt: "fixture", systemPrompt: "fixture", resources: "configured", deadline: null, tools: [tool] };
+  const history = { providerId, sessionDir: start.sessionDir, runId: operation.operationId };
+  try {
+    expect(await handle("start", start)).toEqual(operation);
+    await started.promise;
+    expect(await handle("status", operation)).toEqual({ ...operation, failure: false, outcome: null });
+    expect(await handle("start", start)).toEqual(operation);
+    disconnect = false;
+    expect(await delegated.promise).toEqual({ reference: tool.reference, key: "original-tool-key", args: {} });
+    expect(startPayloads).toEqual([startPayloads[0], startPayloads[0]]);
+    expect(await handle("transcript", { ...history, limit: 2 })).toEqual([expect.objectContaining({ text: text("first").text }),
+      expect.objectContaining({ id: operation.operationId, partial: true, text: "Streaming a response" })]);
+    expect(await handle("release", operation)).toEqual({ released: true });
+    expect(fixture.requests).not.toContain(`${base}/release`);
+    completeTool.resolve({ value: "tool-result" });
+    expect(await returnedTool.promise).toEqual({ callId: "original-tool", result: { output: { value: "tool-result" } } });
+  } finally { completeTool.resolve(null); }
+  disconnect = true;
+  await fixture.restart();
+  expect(await handle("status", operation)).toEqual({ ...operation, failure: false, outcome: null });
+  expect(await handle("start", start)).toEqual(operation);
+  replayOldFrame = true;
+  settled = true;
+  disconnect = false;
+  const deadline = Date.now() + 2500;
+  while (!(await handle("status", operation)).outcome && Date.now() < deadline) await Bun.sleep(25);
+  expect(await handle("status", operation)).toEqual({ ...operation, failure: false, outcome });
+  expect(eventPages.filter(after => after === 3).length).toBeGreaterThanOrEqual(2);
+  expect(startPayloads).toHaveLength(2);
+  const first = await handle("transcript", { ...history, limit: 1, page: true });
+  const cursor = Array.isArray(first) ? null : first.nextCursor;
+  if (!cursor) throw new Error("Expected paged history");
+  expect(first).toMatchObject({ items: [expect.objectContaining({ text: text("first").text })], gaps: [] });
+  expect(await handle("transcript", { ...history, limit: 1, page: true, cursor })).toMatchObject({
+    items: [expect.objectContaining({ text: text("last").text })], gaps: [],
+  });
+  expect(await handle("transcript", { ...history, limit: 10 })).toEqual([expect.objectContaining({ text: text("first").text }),
+    expect.objectContaining({ text: text("last").text })]);
+  expect(await handle("release", operation)).toEqual({ released: true });
+  expect(fixture.requests.filter(path => path === `${base}/release`)).toHaveLength(1);
+});
+
+test("[REMOTE-007] [REMOTE-015] Remote relays granted tools and hooks, retains a result for redelivery and blocks work during stop", async () => {
+  const operation = { operationId: "remote-tool-boundaries" };
+  const base = `/v1/operations/${operation.operationId}`;
+  const outcome = { outcome: "finished", sessionId: "remote-tool-session", error: null } as const;
+  const tool = { name: "m_fixture_list", description: "fixture", parameters: { type: "object" }, reference: crypto.randomUUID() };
+  const callbacks = crypto.randomUUID();
+  const contribution = [{ reference: "local hook reference" }];
+  const calls: unknown[] = [];
+  const hooks: unknown[] = [];
+  const deliveries: { callId: string; result: unknown }[] = [];
+  const ready = Promise.withResolvers<void>();
+  const stopping = Promise.withResolvers<void>();
+  const requestTool = (callId: string, name = tool.name) => ({ kind: "tool_call", name, callId, key: `key-${callId}`, args: { callId } });
+  const events = [
+    { kind: "before_agent_start", callId: "failed-hook" }, { kind: "before_agent_start", callId: "hook" },
+    requestTool("granted"), requestTool("ungranted", "m_fixture_missing"), requestTool("unknown"),
+    requestTool("while-stopping"), requestTool("after-terminal"), { kind: "settled", outcome },
+  ];
+  const stopSequence = 6;
+  let available = stopSequence - 1;
+  let lostResult = false;
+  let launched: unknown;
+  await using fixture = await createFixture(async (request, url) => {
+    if (url.pathname === "/v1/health") return Response.json({ ...daemonHealth, beforeAgentStart: true });
+    if (url.pathname === "/v1/operations/start") { launched = await request.json(); return Response.json(operation); }
+    if (url.pathname === `${base}/status`) return Response.json({ ...operation, outcome: available === events.length ? outcome : null, failure: false });
+    if (url.pathname === `${base}/abort`) { available = Math.max(available, stopSequence); return Response.json({ requested: true }); }
+    if (url.pathname === `${base}/tool-result`) {
+      const delivery = await request.json() as (typeof deliveries)[number];
+      deliveries.push(delivery);
+      if (delivery.callId === "granted" && !lostResult) {
+        lostResult = true;
+        return new Response(null, { status: 503 });
+      }
+      if (["hook", "granted", "unknown", "ungranted"].every(callId => deliveries.some(item => item.callId === callId))) ready.resolve();
+      return Response.json({ accepted: true });
+    }
+    if (url.pathname === `${base}/events`) {
+      const after = Number(url.searchParams.get("afterSeq"));
+      const data = events.slice(after, available).map((event, index) => `data: ${JSON.stringify({ seq: after + index + 1, event })}\n\n`).join("");
+      if (after === stopSequence) stopping.resolve();
+      if (!data) await Bun.sleep(25);
+      return new Response(data, { headers: { "content-type": "text/event-stream" } });
+    }
+    return new Response(null, { status: 404 });
+  }, undefined, async args => {
+    calls.push(args);
+    if (args.key === "key-unknown") throw new Error(`No response for ${token}`);
+    return { value: "delegated answer" };
+  }, args => {
+    hooks.push(args);
+    if (hooks.length === 1) throw new Error(`Internal hook failure for ${token}`);
+    return contribution;
+  });
+  const { handle, registrations } = fixture;
+  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await handle("start", { ...operation, callbacks, providerId, configurationRevision: registrations.get(providerId)!.configuration!.revision,
+      runId: "tool-run", lane: "foreground", cwd: fixture.data, sessionDir: join(fixture.data, "session"), sessionId: null,
+      prompt: "fixture", systemPrompt: "fixture", resources: "configured", deadline: null, tools: [tool] });
+    await ready.promise;
+    expect(log.mock.calls).toContainEqual([JSON.stringify({ component: "remote", event: "hook_delivery_unavailable", error: "Local Chrona could not relay the startup hook" })]);
+    expect(log.mock.calls).toContainEqual([JSON.stringify({ component: "remote", event: "operation_disconnected", error: "Remote daemon returned HTTP 503" })]);
+    expect(JSON.stringify(log.mock.calls)).not.toContain(token);
+  } finally { log.mockRestore(); }
+  expect(launched).toMatchObject({ run: { ...operation, beforeAgentStart: true } });
+  expect(hooks).toEqual([{ callbackId: callbacks }, { callbackId: callbacks }]);
+  expect(deliveries.filter(item => item.callId === "granted")).toEqual(Array.from({ length: 2 }, () => ({ callId: "granted", result: { output: { value: "delegated answer" } } })));
+  expect(deliveries).toContainEqual({ callId: "hook", result: { output: contribution } });
+  expect(deliveries).toContainEqual({ callId: "ungranted", result: { error: "Local Chrona tool grant is unavailable" } });
+  expect(deliveries).toContainEqual({ callId: "unknown", result: { error: "Local Chrona could not confirm the tool result" } });
+  expect(await handle("abort", operation)).toEqual({ requested: true });
+  await stopping.promise;
+  expect(await handle("status", operation)).toEqual({ ...operation, failure: false, outcome: null });
+  available = events.length;
+  const deadline = Date.now() + 2500;
+  while (!(await handle("status", operation)).outcome && Date.now() < deadline) await Bun.sleep(25);
+  expect(await handle("status", operation)).toEqual({ ...operation, failure: false, outcome });
+  expect(calls).toEqual(["granted", "unknown"].map(callId => ({ reference: tool.reference, key: `key-${callId}`, args: { callId } })));
+  expect(deliveries).toHaveLength(5);
+});
+
+test("[REMOTE-002] [REMOTE-015] registration failures preserve the saved host and a refresh retries a transient failure", async () => {
+  let fail = true;
+  const attempted: string[] = [];
+  await using fixture = await createFixture(() => Response.json(daemonHealth), registration => {
+    attempted.push(registration.id);
+    if (fail && registration.id === providerId) throw Object.assign(new Error(`Temporary registration failure using ${token}`), { code: "unavailable" });
+  });
+  const { endpoint, handle, registrations } = fixture;
+  const node = { ...host, endpoint };
+  const other = { slug: "next_node", name: "Next node", enabled: true, endpoint };
+  const otherId = "remote-next-node-pi";
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await expect(handle("save-host", node)).rejects.toMatchObject({ code: "conflict", message: "Host was saved locally but its provider registration failed" });
+    expect(await handle("hosts", {})).toEqual([{ ...node, tokenConfigured: true }]);
+    expect(registrations.has(providerId)).toBe(false);
+    await handle("save-host", other);
+    expect(registrations.get(otherId)).toMatchObject({ id: otherId });
+    expect(log.mock.calls).toContainEqual([JSON.stringify({ component: "remote", event: "host_registration_failed", error: "Local Chrona could not register the provider" })]);
+    expect(JSON.stringify(log.mock.calls)).not.toContain(token);
+    fail = false;
+    await fixture.refresh();
+    expect(registrations.get(providerId)).toMatchObject({ id: providerId, name: "Fixture node · Pi" });
+    await fixture.refresh();
+    expect(attempted).toEqual([providerId, providerId, otherId, providerId, otherId]);
+  } finally { log.mockRestore(); }
+});
+
+test("[REMOTE-004] health and settings report online, unavailable, and missing model metadata", async () => {
+  let reachable = true;
+  let modelsReadable = true;
+  await using fixture = await createFixture((_request, url) => {
+    if (!reachable) return new Response(null, { status: 503 });
+    if (url.pathname === "/v1/health") return Response.json(daemonHealth);
+    if (url.pathname === "/v1/models" && modelsReadable) return Response.json(modelPage);
+    return new Response(null, { status: 503 });
+  });
+  const { handle, endpoint } = fixture;
+  const probe = { action: "item-action", collection: "hosts", itemKey: host.slug, actionId: "test" };
+  await handle("save-host", { ...host, endpoint });
+  expect(await handle("settings", {})).toMatchObject({ values: { hosts: [{ _status: { label: "待测试" } }] } });
+  expect(await handle("health", { providerId })).toEqual(health);
+  expect(await handle("test-host", { slug: host.slug })).toEqual(health);
+  expect(await handle("settings", probe)).toMatchObject({ ok: true, message: expect.stringMatching(/连接成功.*1 个模型/u) });
+  modelsReadable = false;
+  expect(await handle("settings", probe)).toMatchObject({ ok: true, message: expect.stringContaining("模型列表暂不可读") });
+  expect(await handle("settings", {})).toMatchObject({ values: { hosts: [{ _status: { label: "在线" } }] } });
+  reachable = false;
+  const offline = await handle("health", { providerId });
+  expect(offline).toMatchObject({ available: false, error: expect.any(String) });
+  expect(await handle("test-host", { slug: host.slug })).toEqual(offline);
+  expect(await handle("settings", probe)).toEqual({ ok: false, message: offline.error! });
+  const offlineSettings = await handle("settings", {});
+  expect(offlineSettings).toMatchObject({ values: { hosts: [{ _status: { label: "离线" } }] } });
+  expect(JSON.stringify({ offline, offlineSettings })).not.toContain(token);
+});
+
 test("application projects generated daemon capabilities onto public Pi health", async () => {
   let response: unknown;
   await using fixture = await createFixture(() => Response.json(response));
@@ -146,7 +574,7 @@ test("application projects generated daemon capabilities onto public Pi health",
   }), { numRuns: 35 });
 });
 
-test("application routes inspections, uses public model pages and strips remote credentials", async () => {
+test("[REMOTE-012] application routes inspections, uses public model pages and strips remote credentials", async () => {
   await using fixture = await createFixture((request, url) => {
     const path = "/remote/file with spaces.txt";
     switch (url.pathname) {
@@ -159,10 +587,6 @@ test("application routes inspections, uses public model pages and strips remote 
         expect(Object.fromEntries(url.searchParams)).toEqual({ path, offset: "0", maxBytes: "32768", encoding: "auto" });
         return Response.json({ resolvedPath: path, name: "file with spaces.txt", size: token.length, mtime: "2025-01-01T00:00:00Z", revision: "file-revision",
           kind: "text", mime: "text/plain", encoding: "utf8", offset: 0, bytesRead: token.length, nextOffset: null, eof: true, chunk: token });
-      case "/v1/preview/content":
-        expect(Object.fromEntries(url.searchParams)).toEqual({ path, revision: "preview-revision" });
-        expect(request.headers.get("range")).toBe("bytes=0-3");
-        return new Response("test", { status: 206 });
       default: return new Response(null, { status: 404 });
     }
   });
@@ -188,18 +612,62 @@ test("application routes inspections, uses public model pages and strips remote 
   const path = "/remote/file with spaces.txt";
   const file = await handle("inspect", { ...route, query: "file", args: { path } });
   expect(file).toMatchObject({ query: "file", version: 1, data: { resolvedPath: path, chunk: "[redacted]", eof: true } });
-  const preview = await handle("inspect", { ...route, query: "preview", args: { path, action: "content", revision: "preview-revision", range: "bytes=0-3" } });
-  expect(preview).toMatchObject({ query: "preview", version: 1 });
-  expect(preview.data.port).toBeNumber();
-  expect(preview.data.ref).toBeString();
-  const previewUrl = `http://127.0.0.1:${preview.data.port}/${preview.data.ref}`;
-  const response = await fetch(previewUrl);
-  expect(response.status).toBe(206);
-  expect(await response.text()).toBe("test");
-  expect((await fetch(previewUrl)).status).toBe(404);
+  await handle("remove-host", { slug: host.slug });
+  await expect(handle("inspect", { ...route, query: "environment" })).rejects.toMatchObject({ code: "conflict" });
 });
 
-test("application classifies HTTP errors and settles unsupported operations without dispatch", async () => {
+test("[REMOTE-013] preview references read only the selected host and expire without falling back", async () => {
+  const path = "/remote/file with spaces.txt";
+  let revision = "preview-revision";
+  await using fixture = await createFixture((request, url) => {
+    expect(url.searchParams.get("path")).toBe(path);
+    if (url.pathname === "/v1/preview") {
+      return Response.json(url.searchParams.get("list") === "1" ? { entries: [{ name: "child.txt" }], revision } : { name: "file with spaces.txt", revision });
+    }
+    expect(url.pathname).toBe("/v1/preview/content");
+    if (url.searchParams.get("revision") !== revision) return Response.json({ code: "revision_changed" }, { status: 409 });
+    expect(request.headers.get("range")).toBe("bytes=0-3");
+    return new Response("test", { status: 206 });
+  });
+  await using alternate = await createFixture(() => new Response("wrong host"));
+  const { handle, registrations, requests } = fixture;
+  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  await handle("save-host", { slug: "disabled", name: "Alternate", enabled: true, endpoint: alternate.endpoint });
+  const route = { providerId, configurationRevision: registrations.get(providerId)!.configuration!.revision, query: "preview", version: 1 };
+  const offer = async (action: "stat" | "list" | "content", fileRevision = "preview-revision") => {
+    const args = { action, path, ...(action === "content" && { revision: fileRevision, range: "bytes=0-3" }) };
+    const preview = await handle("inspect", { ...route, args });
+    expect(preview.query).toBe("preview");
+    expect(preview.version).toBe(1);
+    expect(preview.data.port).toBeNumber();
+    expect(preview.data.ref).toBeString();
+    return `http://127.0.0.1:${preview.data.port}/${preview.data.ref}`;
+  };
+  expect(await (await fetch(await offer("stat"))).json()).toEqual({ name: "file with spaces.txt", revision });
+  expect(await (await fetch(await offer("list"))).json()).toEqual({ entries: [{ name: "child.txt" }], revision });
+  const content = await offer("content");
+  const response = await fetch(content);
+  expect(response.status).toBe(206);
+  expect(await response.text()).toBe("test");
+  expect((await fetch(content)).status).toBe(404);
+  revision = "changed";
+  const stale = await fetch(await offer("content"));
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toEqual({ code: "revision_changed" });
+  const expiry = await offer("stat");
+  const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 15_001);
+  try { expect((await fetch(expiry)).status).toBe(404); }
+  finally { clock.mockRestore(); }
+  const offlineRef = await offer("stat");
+  await fixture.stopDaemon();
+  const offline = await fetch(offlineRef);
+  expect(offline.status).toBe(503);
+  expect(await offline.json()).toEqual({ code: "provider_offline" });
+  expect(requests).toEqual(["/v1/preview", "/v1/preview", "/v1/preview/content", "/v1/preview/content"]);
+  expect(alternate.requests).toEqual([]);
+});
+
+test("[REMOTE-012] application classifies HTTP errors and settles unsupported operations without dispatch", async () => {
   let status = 400;
   await using fixture = await createFixture(() => new Response(null, { status }));
   const { handle, registrations, requests } = fixture;

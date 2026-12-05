@@ -59,7 +59,7 @@ export async function buildDaemon(outdir: string) {
 export async function buildModule(outdir: string) {
   await buildDaemon(outdir);
   const manifest = providerManifest({ name: "remote", description: "Remote Pi providers for Chrona Chat", entry: "index.ts", tests: ["test-entry.ts"],
-    keepAlive: true, activated: true, uses: ["agent.register", "runtime-callback.event", "tool-delegation.invoke", "secrets.get"],
+    keepAlive: true, activated: true, uses: ["agent.register", "runtime-callback.event", "runtime-callback.before-agent-start", "tool-delegation.invoke", "secrets.get"],
     effects: ["network"], data: { schema: 1 }, secrets: ["remote_provider_tokens"] }, endpoints);
   await writeFile(join(outdir, "module.json"), JSON.stringify(manifest, null, 2) + "\n");
   const runtime = await Bun.build({ entrypoints: [join(import.meta.dir, "runtime.ts"), join(import.meta.dir, "material-test.ts")],

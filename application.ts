@@ -2,13 +2,14 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import type { AgentProviderRegistration, providerModelsV1 } from "@chrona/contracts/steward";
+import { agentHookContribution, type AgentProviderRegistration, type providerModelsV1 } from "@chrona/contracts/steward";
 import {
   createModelCache, createRemoteClient, digestOf, openTranscriptStore, ProviderError,
    redact, redactTranscript, remoteOutcome, remoteRun, runtimeBridge, syncProviders,
   type RemoteEvent, type RemoteRun, type RuntimeCall, type ToolResult,
 } from "../chrona-provider-kit/src";
 import { directoryArgs, fileReadArgs } from "../chrona-provider-kit/src/transport/remote-protocol";
+import { createPreviewBridge, previewRequest } from "../chrona-provider-kit/src/transport/preview-bridge";
 import { openHosts, providerId, revision, secretName, type Host } from "./hosts-config";
 import { endpoints, inject, inspectInput, settingsInput, startInput, transcriptInput } from "./schema";
 
@@ -31,11 +32,12 @@ function declaration(host: Host): AgentProviderRegistration {
   return { id: providerId(host), name: `${host.name.slice(0, 95)} · Pi`, protocolVersion: 1,
     capabilities: { conversation: true, completion: false, native: false, images: false, interactions: false, resume: true, liveTranscript: true },
     endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", ...(host.removed ? {} : { inspect: "inspect" }) },
-    inspections: host.removed ? undefined : ["models", "environment", "directories", "file"].map(query => ({ query, scope: "provider", version: 1 })), configuration: { tool: "settings", revision: revision(host) },
+    inspections: host.removed ? undefined : ["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider", version: 1 })), configuration: { tool: "settings", revision: revision(host) },
   };
 }
 
 export function createRemoteApplication(data: string, call: RuntimeCall, transport = fetch) {
+  const previews = createPreviewBridge();
   mkdirSync(data, { recursive: true, mode: 0o700 });
   const db = new Database(join(data, "operations.sqlite"), { create: true, strict: true });
   db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 3000;" +
@@ -70,7 +72,8 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   let mutations: Promise<unknown> = Promise.resolve();
   let registrationDirty = true;
   const hostProbes = new Map<string, { revision: string; available: boolean }>();
-  const log = (event: string, error: unknown) => console.error(JSON.stringify({ component: "remote", event, error: explain(error) }));
+  const log = (event: string, error: unknown, fallback = "Remote daemon did not respond") =>
+    console.error(JSON.stringify({ component: "remote", event, error: error instanceof ProviderError ? error.message : fallback }));
   function wakeFollow(id: string) { pollWake.get(id)?.abort(); }
   function change<T>(work: () => Promise<T>) {
     const pending = mutations.then(work);
@@ -80,7 +83,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   async function sync(changed?: string) {
     const failures = await syncProviders(hosts.list().map(declaration), args => call("agent.register", args));
     registrationDirty = failures.some(({ error }) => !(error && typeof error === "object" && "code" in error && error.code === "conflict"));
-    for (const { error } of failures) log("host_registration_failed", error);
+    for (const { error } of failures) log("host_registration_failed", error, "Local Chrona could not register the provider");
     if (changed && failures.some(({ id }) => id === changed)) throw new ProviderError("conflict", "Host was saved locally but its provider registration failed");
   }
   async function credentials() {
@@ -101,7 +104,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     if (!host || host.removed || !host.enabled && !checkDisabled) return unavailable("Remote host is disabled or removed");
     try {
       const { remote, token } = await client(host);
-      const { hostname: _host, platform: _os, workspaceRoot: _root, drivers, ...result } = await remote.health();
+      const { hostname: _host, platform: _os, workspaceRoot: _root, drivers, beforeAgentStart: _hook, ...result } = await remote.health();
       if (drivers && !drivers.some(driver => driver.driver === "pi" && driver.available)) {
         return unavailable(result.error ?? "Pi is unavailable on the remote host");
       }
@@ -203,7 +206,10 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
             stopRequest.run(id);
             await remote.abort(id);
           } else if (launchPending && binding && dispatch.run(id).changes) {
-            try { await remote.start(binding.run); }
+            try {
+              const capabilities = await remote.health().catch(error => { log("hook_capability_unavailable", error); return null; });
+              await remote.start({ ...binding.run, ...(capabilities?.beforeAgentStart ? { beforeAgentStart: true } : {}) });
+            }
             catch (error) {
               const rejected = error instanceof ProviderError && (error.code === "invalid" || error.code === "capacity" || error.code === "forbidden" || error.code === "not_found");
               const refused = error instanceof TypeError && "code" in error && error.code === "ECONNREFUSED";
@@ -255,6 +261,15 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
               } else {
                 checkpoint.run(seq, null, null, id);
               }
+            } else if (event.kind === "before_agent_start") {
+              if (binding && !observed.outcome && !operation(id).stopping) {
+                try {
+                  const result = await call("runtime-callback.before-agent-start", { callbackId: binding.callbacks });
+                  const output = redactTranscript(z.array(agentHookContribution).max(4).parse(result), [token]);
+                  if (!operation(id).stopping && live.get(id) === binding) await remote.toolResult(id, { callId: event.callId, result: { output } });
+                } catch (error) { log("hook_delivery_unavailable", error, "Local Chrona could not relay the startup hook"); }
+              }
+              checkpoint.run(seq, null, null, id);
             } else if (event.kind === "settled") {
               await settleLocally({ ...operation(id), seq }, redactTranscript(event.outcome, [token]), binding);
               return;
@@ -322,6 +337,11 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       const { remote, token } = await client(host);
       return { query: input.query, version: 1, data: redactTranscript(await remote.directories(args), [token]) };
     }
+    if (input.query === "preview") {
+      const args = previewRequest.parse(input.args);
+      const { remote } = await client(host);
+      return { query: input.query, version: 1, data: previews.offer(signal => remote.preview(args, signal)) };
+    }
     if (input.query === "file") {
       const { remote, token } = await client(host);
       const file = await remote.file(fileReadArgs.parse(input.args));
@@ -381,7 +401,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     async activate() { registrationDirty = true; await change(sync); },
     resume() { for (const row of open.all()) follow(row.operationId); },
     async refresh() { if (registrationDirty) await change(() => sync()); },
-    async stop() { stopping.abort(); await Promise.all([...following.values(), ...executingTools.values()]); db.close(); },
+    async stop() { previews.stop(); stopping.abort(); await Promise.all([...following.values(), ...executingTools.values()]); db.close(); },
     async handle(name: keyof typeof endpoints, raw: unknown) {
       const schema = endpoints[name];
       if (!schema) throw new ProviderError("not_found", "Remote provider tool not found");
