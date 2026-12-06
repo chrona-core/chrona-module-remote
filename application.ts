@@ -300,7 +300,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     }
     const host = findHost(input.providerId);
     const boundary = "\n\nExecution environment: Native bash/read/write/edit operate on the remote Pi host. All m_* tools run on the local Chrona host. The two filesystems are separate. Do not pass remote paths as local Chrona paths.";
-    const author = tools.some(tool => tool.name.startsWith("m_author_")) ? "\nFor Chrona module authoring, omit to when calling m_author_template to receive templates inline. Use m_author_write/read/list for source and PLAN.md under the local Author workspace, validate with m_author_validate({input:{path:<workspace>,runTests:true}}), then use m_author_prepare_submission and m_author_submit locally." : "";
+    const author = tools.some(tool => tool.name.startsWith("m_author_")) ? "\nFor Chrona module authoring, omit to in m_author_template to receive starter files inline. When the selected files are available in a local workspace, call m_author_submit with top-level item and material, using the absolute local path as material.from. For material already imported into Author, m_author_validate takes top-level path and runTests. Native tools on this remote host cannot write the local build directory." : "";
     const { remoteCwd, ...options } = providerOptions ?? {};
     const run = remoteRun.safeParse({ operationId, cwd: remoteCwd, contextKey: digestOf(sessionDir), sessionId, deadline, prompt,
       systemPrompt: `${systemPrompt}${boundary}${author}`, model, providerOptions: providerOptions ? options : undefined, tools: tools.map(({ reference: _reference, ...tool }) => tool) });
