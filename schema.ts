@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { agentInspectOutput, providerInspectInput, runtimeHealthSchema, runtimeStartSchema, runtimeTranscriptSchema } from "@chrona/contracts/steward";
+import { agentInspectOutput, providerInspectInput, runtimeHealthSchema, runtimeStartSchema, runtimeTranscriptManifestSchema, runtimeTranscriptSchema } from "@chrona/contracts/steward";
 import { operationId, remoteStatus } from "../chrona-provider-kit/src/transport/remote-protocol";
 import { hostInput, hostView, slug } from "./hosts-config";
 
@@ -19,6 +19,11 @@ const settingsOutput = z.union([
   z.object({ version: z.literal(1), sections: z.array(z.looseObject({ id: z.string(), title: z.string() })), values: z.looseObject({}) }),
   z.object({ ok: z.boolean(), message: z.string() }),
 ]);
+function transcriptOutput<T extends z.ZodType>(items: T) {
+  return z.union([items, z.strictObject({ items, nextCursor: z.string().nullable(),
+    gaps: z.array(z.strictObject({ reason: z.string() })) })]);
+}
+export const transcriptManifestOutput = transcriptOutput(runtimeTranscriptManifestSchema);
 export const endpoints = {
   health: { input: routed, output: runtimeHealthSchema, readOnly: true },
   start: { input: startInput, output: operation },
@@ -27,8 +32,7 @@ export const endpoints = {
   abort: { input: operation, output: z.strictObject({ requested: z.literal(true) }) },
   inject: { input: inject, output: z.strictObject({ accepted: z.literal(true) }) },
   release: { input: operation, output: z.strictObject({ released: z.literal(true) }) },
-  transcript: { input: transcriptInput, output: z.union([runtimeTranscriptSchema, z.strictObject({ items: runtimeTranscriptSchema,
-    nextCursor: z.string().nullable(), gaps: z.array(z.strictObject({ reason: z.string() })) })]), readOnly: true },
+  transcript: { input: transcriptInput, output: transcriptOutput(runtimeTranscriptSchema), readOnly: true },
   settings: { input: settingsInput, output: settingsOutput, visibility: "owner", agentTool: false,
     description: "Read or update remote Pi host configurations and test host connectivity." },
   hosts: { input: z.strictObject({}), output: z.array(hostView), readOnly: true, visibility: "owner", agentTool: false,

@@ -328,12 +328,20 @@ test("[REMOTE-006] [REMOTE-010] [REMOTE-011] the original operation recovers a l
   const eventPages: number[] = [];
   let disconnect = false, replayOldFrame = false, settled = false;
   const outcome = { outcome: "finished", sessionId: "original-session", error: null } as const;
-  const text = (id: string) => ({ kind: "text", id, at: "2025-01-01T00:00:00.000Z", text: `Historical ${id}` });
+  const at = "2025-01-01T00:00:00.000Z", messageId = "source.jsonl:42";
+  const firstItem = { kind: "text" as const, id: "source.jsonl:10:0", at, text: "Historical first" };
+  const lastItem = { kind: "text" as const, id: `${messageId}:0`, at, text: "Historical last", messageId };
+  const batchCall = { kind: "tool" as const, id: `${messageId}:1`, at, tool: "tool_batch", args: "{}", messageId, callId: "source-batch" };
+  const batchChild = { index: 0, toolName: "read" as const, isError: false, resultText: "output [redacted]", truncated: false };
+  const batchResult = { kind: "result" as const, id: "source.jsonl:80:0", at, tool: "tool_batch", text: "batch output", error: false, callId: "source-batch",
+    batchDetails: { items: [batchChild], total: 1, succeeded: 1, failed: 0 } };
   const frames = [
-    { kind: "transcript_item", item: text("first") },
+    { kind: "transcript_item", item: firstItem },
     { kind: "live_partial", text: "Streaming a response" },
     { kind: "tool_call", name: "m_fixture_list", callId: "original-tool", key: "original-tool-key", args: {} },
-    { kind: "transcript_item", item: text("last") },
+    { kind: "transcript_item", item: lastItem },
+    { kind: "transcript_item", item: batchCall },
+    { kind: "transcript_item", item: { ...batchResult, batchDetails: { ...batchResult.batchDetails, items: [{ ...batchChild, resultText: `output ${token}` }] } } },
     { kind: "settled", outcome },
   ];
   await using fixture = await createFixture(async (request, url) => {
@@ -376,8 +384,10 @@ test("[REMOTE-006] [REMOTE-010] [REMOTE-011] the original operation recovers a l
     disconnect = false;
     expect(await delegated.promise).toEqual({ reference: tool.reference, key: "original-tool-key", args: {} });
     expect(startPayloads).toEqual([startPayloads[0], startPayloads[0]]);
-    expect(await handle("transcript", { ...history, limit: 2 })).toEqual([expect.objectContaining({ text: text("first").text }),
+    const live = await handle("transcript", { ...history, limit: 2 });
+    expect(live).toEqual([{ ...firstItem, id: `${operation.operationId}:1` },
       expect.objectContaining({ id: operation.operationId, partial: true, text: "Streaming a response" })]);
+    expect(Array.isArray(live) && live[1]).not.toHaveProperty("messageId");
     expect(await handle("release", operation)).toEqual({ released: true });
     expect(fixture.requests).not.toContain(`${base}/release`);
     completeTool.resolve({ value: "tool-result" });
@@ -395,15 +405,24 @@ test("[REMOTE-006] [REMOTE-010] [REMOTE-011] the original operation recovers a l
   expect(await handle("status", operation)).toEqual({ ...operation, failure: false, outcome });
   expect(eventPages.filter(after => after === 3).length).toBeGreaterThanOrEqual(2);
   expect(startPayloads).toHaveLength(2);
-  const first = await handle("transcript", { ...history, limit: 1, page: true });
-  const cursor = Array.isArray(first) ? null : first.nextCursor;
-  if (!cursor) throw new Error("Expected paged history");
-  expect(first).toMatchObject({ items: [expect.objectContaining({ text: text("first").text })], gaps: [] });
-  expect(await handle("transcript", { ...history, limit: 1, page: true, cursor })).toMatchObject({
-    items: [expect.objectContaining({ text: text("last").text })], gaps: [],
-  });
-  expect(await handle("transcript", { ...history, limit: 10 })).toEqual([expect.objectContaining({ text: text("first").text }),
-    expect.objectContaining({ text: text("last").text })]);
+  const expected = [
+    { ...firstItem, id: `${operation.operationId}:1` },
+    { ...lastItem, id: `${operation.operationId}:4` },
+    { ...batchCall, id: `${operation.operationId}:5` },
+    { ...batchResult, id: `${operation.operationId}:6` },
+  ];
+  const paged = [];
+  let cursor: string | undefined;
+  for (const item of expected) {
+    const page = await handle("transcript", { ...history, limit: 1, page: true, ...(cursor ? { cursor } : {}) });
+    if (Array.isArray(page)) throw new Error("Expected paged history");
+    expect(page.items).toEqual([item]);
+    expect(page.gaps).toEqual([]);
+    paged.push(...page.items);
+    cursor = page.nextCursor ?? undefined;
+  }
+  expect(cursor).toBeUndefined();
+  expect(await handle("transcript", { ...history, limit: 10 })).toEqual(paged);
   expect(await handle("release", operation)).toEqual({ released: true });
   expect(fixture.requests.filter(path => path === `${base}/release`)).toHaveLength(1);
 });
@@ -706,4 +725,90 @@ test("[REMOTE-012] application classifies HTTP errors and settles unsupported op
     await expect(handle(name, { operationId: "unknown", ...(name === "inject" ? { message: "steer" } : {}) })).rejects.toMatchObject({ code: "not_found" });
   }
   expect(requests).toHaveLength(httpCalls);
+});
+
+test("[KERNEL-192] Remote rejects unknown restricted capability and observes a lost restricted start without resubmitting", async () => {
+  const ordinaryStarts: string[] = [], restrictedStarts: string[] = [];
+  const binding = crypto.randomUUID();
+  const parentPolled = Promise.withResolvers<void>();
+  const childPolled = Promise.withResolvers<void>();
+  const capabilitySeen = Promise.withResolvers<void>();
+  const capabilityReady = Promise.withResolvers<void>();
+  const outcome = { outcome: "finished", sessionId: "child-session", error: null } as const;
+  let capability: "old" | "unknown" | "current" = "old", settled = false;
+  await using fixture = await createFixture(async (request, url) => {
+    if (url.pathname === "/v1/health") return Response.json(daemonHealth);
+    if (url.pathname === "/v1/operations/start") {
+      const { run } = await request.json();
+      ordinaryStarts.push(run.operationId);
+      return Response.json({ operationId: run.operationId });
+    }
+    if (url.pathname === "/v1/operations/start-restricted") {
+      const value = await request.json();
+      restrictedStarts.push(value.run.operationId);
+      expect(value).toMatchObject({ restriction: { version: 1, piVersion: "1.8.0", binding, parentOperationId: "parent" }, run: { tools: [] } });
+      expect(value.run).not.toHaveProperty("cwd");
+      expect(value.run.providerOptions ?? {}).not.toHaveProperty("chronaRestrictedDelegation");
+      return new Response(null, { status: 503 });
+    }
+    const [, , , id, action] = url.pathname.split("/");
+    if (action === "restricted-conversation") {
+      if (capability === "old") return new Response(null, { status: 404 });
+      if (capability === "unknown") return Response.json({ version: 99, piVersion: "1.8.0", binding });
+      capabilitySeen.resolve();
+      await capabilityReady.promise;
+      return Response.json({ version: 1, piVersion: "1.8.0", binding });
+    }
+    if (action === "status") {
+      if (id === "parent") parentPolled.resolve();
+      else if (id === "accepted-loss") childPolled.resolve();
+      return Response.json({ operationId: id, outcome: settled && id === "accepted-loss" ? outcome : null, failure: false });
+    }
+    if (action === "events") {
+      await Bun.sleep(20);
+      return new Response(settled && id === "accepted-loss" ? `data: ${JSON.stringify({ seq: 1, event: { kind: "settled", outcome } })}\n\n` : "",
+        { headers: { "content-type": "text/event-stream" } });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const { handle, registrations } = fixture;
+  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  const base = { callbacks: crypto.randomUUID(), providerId, configurationRevision: registrations.get(providerId)!.configuration!.revision,
+    lane: "background", cwd: fixture.data, sessionDir: fixture.data, sessionId: null, prompt: "fixture", systemPrompt: "fixture", tools: [] };
+  await handle("start", { ...base, operationId: "parent", runId: "parent", resources: "configured", deadline: null });
+  await parentPolled.promise;
+  const restricted = { ...base, resources: "minimal", deadline: new Date(Date.now() + 30_000).toISOString(),
+    providerOptions: { chronaRestrictedDelegation: true, chronaRestrictedParentRunId: "parent" } };
+  async function waitOutcome(operationId: string) {
+    for (let tries = 0; tries < 150; tries++) {
+      const { outcome } = await handle("status", { operationId });
+      if (outcome) return outcome;
+      await Bun.sleep(15);
+    }
+    throw new Error(`No outcome for ${operationId}`);
+  }
+  for (const mode of ["old", "unknown"] as const) {
+    capability = mode;
+    await handle("start", { ...restricted, operationId: mode, runId: mode });
+    expect(await waitOutcome(mode)).toMatchObject({ outcome: "unavailable" });
+  }
+  expect(restrictedStarts).toEqual([]);
+  capability = "current";
+  await handle("start", { ...restricted, operationId: "changed", runId: "changed" });
+  await capabilitySeen.promise;
+  await handle("save-host", { ...host, name: "Renamed node", endpoint: fixture.endpoint });
+  capabilityReady.resolve();
+  expect(await waitOutcome("changed")).toMatchObject({ outcome: "unavailable", error: "Remote restricted conversation binding or deadline changed" });
+  expect(restrictedStarts).toEqual([]);
+  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  const child = { ...restricted, operationId: "accepted-loss", runId: "accepted-loss" };
+  await handle("start", child);
+  await childPolled.promise;
+  expect(await handle("status", { operationId: child.operationId })).toMatchObject({ outcome: null });
+  await handle("start", child);
+  await fixture.restart();
+  settled = true;
+  expect(await waitOutcome(child.operationId)).toEqual(outcome);
+  expect(ordinaryStarts).toEqual(["parent"]);
+  expect(restrictedStarts).toEqual(["accepted-loss"]);
 });

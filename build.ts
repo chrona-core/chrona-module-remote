@@ -2,7 +2,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promise
 import { constants } from "node:fs";
 import { providerManifest } from "../chrona-provider-kit/src/shell/manifest";
 import { stageModuleMaterial } from "../chrona-module-pi/dependencies";
-import { endpoints } from "./schema";
+import { endpoints, transcriptManifestOutput } from "./schema";
 import { join, resolve } from "node:path";
 import { buildProcessHelper } from "../Chrona/packages/process/scripts/build-helper";
 
@@ -60,7 +60,9 @@ export async function buildModule(outdir: string) {
   await buildDaemon(outdir);
   const manifest = providerManifest({ name: "remote", description: "Remote Pi providers for Chrona Chat", entry: "index.ts", tests: ["test-entry.ts"],
     keepAlive: true, activated: true, uses: ["agent.register", "runtime-callback.event", "runtime-callback.before-agent-start", "tool-delegation.invoke", "secrets.get"],
-    effects: ["network"], data: { schema: 1 }, secrets: ["remote_provider_tokens"] }, endpoints);
+    effects: ["network"], data: { schema: 1 }, secrets: ["remote_provider_tokens"] }, {
+    ...endpoints, transcript: { ...endpoints.transcript, output: transcriptManifestOutput },
+  });
   await writeFile(join(outdir, "module.json"), JSON.stringify(manifest, null, 2) + "\n");
   const runtime = await Bun.build({ entrypoints: [join(import.meta.dir, "runtime.ts"), join(import.meta.dir, "material-test.ts")],
     outdir, target: "bun", external: ["chrona"], minify: true });

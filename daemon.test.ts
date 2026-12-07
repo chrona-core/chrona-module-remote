@@ -271,6 +271,7 @@ test("[PKIT-027] bundled daemon authenticates, streams Pi, resumes, bridges tool
     expect((await until(async () => (await status("timed")).outcome ?? undefined)).outcome).toBe("timed_out");
     expect((await start("aborted", { prompt: "hang" })).status).toBe(200);
     await until(async () => (await daemon.request("operations/aborted/inject", { message: "steer" })).ok ? true : undefined);
+    expect((await daemon.request("operations/aborted/restricted-conversation")).status).toBe(403);
     expect((await daemon.request("operations/aborted/abort", {})).status).toBe(200);
     expect((await until(async () => (await status("aborted")).outcome ?? undefined)).outcome).toBe("failed");
     expect((await start("restart", { prompt: "hang" })).status).toBe(200);
