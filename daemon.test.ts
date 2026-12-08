@@ -35,6 +35,7 @@ for await (const line of input) {
   else if (c.type === 'prompt' && c.streamingBehavior) { reply(c); }
   else if (c.type === 'prompt') {
     reply(c);
+    if (c.message === 'verify-image' && JSON.stringify(c.images) !== JSON.stringify([{ type: 'image', data: 'Zml4dHVyZQ==', mimeType: 'image/png' }])) process.exit(9);
     let reference = false;
     if (c.message === 'hook') {
       await hooks.get('before_agent_start')({ systemPrompt: 'base' });
@@ -53,6 +54,22 @@ for await (const line of input) {
       }
     }
     void (async () => {
+      if (c.message === 'tool-progress') {
+        const toolCallId = 'call_progress', toolName = 'subagent', args = { agent: 'reviewer', task: 'Inspect fixture' };
+        const save = message => appendFileSync(file, JSON.stringify({ type: 'message', timestamp: new Date().toISOString(), message }) + '\\n');
+        const call = { role: 'assistant', content: [{ type: 'toolCall', id: toolCallId, name: toolName, arguments: args }] };
+        save(call);
+        emit({ type: 'message_end', message: call });
+        emit({ type: 'tool_execution_start', toolCallId, toolName, args });
+        const progress = { index: 0, agent: args.agent, status: 'running', progressText: 'Reading fixture', toolCount: 1 };
+        emit({ type: 'tool_execution_update', toolCallId, toolName, partialResult: { content: [{ type: 'text', text: 'Working' }], details: { mode: 'single', results: [], progress: [progress] } } });
+        while (!existsSync(join(process.cwd(), 'finish-tool'))) await Bun.sleep(25);
+        const result = { content: [{ type: 'text', text: 'Done' }], details: { mode: 'single', results: [{ index: 0, agent: args.agent, exitCode: 0, finalOutput: 'Done' }] } };
+        save({ role: 'toolResult', toolCallId, toolName, ...result });
+        emit({ type: 'tool_execution_end', toolCallId, toolName, result, isError: false });
+        streaming = false; emit({ type: 'agent_end' }); emit({ type: 'agent_settled' });
+        return;
+      }
       if (c.message === 'many') {
         for (let i = 1; i <= 320; i++) {
           const message = { role: 'assistant', content: [{ type: 'text', text: 'step-' + i }] };
@@ -173,9 +190,9 @@ test("[PKIT-027] bundled daemon authenticates, streams Pi, resumes, bridges tool
     } catch (error) { child.kill(); throw error; }
   };
   let daemon = await launch();
-  const start = (operationId: string, extra: Partial<RemoteRun> = {}) => {
+  const start = (operationId: string, extra: Partial<RemoteRun> = {}, liveTools = false) => {
     const run: RemoteRun = { operationId, contextKey: "a".repeat(64), deadline: null, sessionId: null, prompt: "hello", systemPrompt: "", tools: [], ...extra };
-    return daemon.request("operations/start", { run, digest: digestOf(run) });
+    return daemon.request("operations/start", { run, digest: digestOf(run) }, true, liveTools ? { "Chrona-Live-Tools": "1" } : undefined);
   };
   const status = async (id: string) => {
     const response = await daemon.request(`operations/${id}/status`);
@@ -194,7 +211,11 @@ test("[PKIT-027] bundled daemon authenticates, streams Pi, resumes, bridges tool
   };
   try {
     expect((await daemon.request("health", undefined, false)).status).toBe(401);
-    expect(await (await daemon.request("health")).json()).toMatchObject({ available: true, beforeAgentStart: true });
+    expect(await (await daemon.request("health")).json()).toMatchObject({ available: true, beforeAgentStart: true,
+      drivers: [{ driver: "pi", capabilities: { images: true } }] });
+    expect((await start("with-image", { contextKey: "b".repeat(64), prompt: "verify-image",
+      images: [{ mime: "image/png", base64: "Zml4dHVyZQ==" }] })).status).toBe(200);
+    expect((await until(async () => (await status("with-image")).outcome ?? undefined)).outcome).toBe("finished");
     expect(await (await daemon.request("models")).json()).toMatchObject({ models: [{ id: "test/fixture", effort: { options: ["low", "high"] } }] });
     expect((await daemon.request("directories", undefined, false)).status).toBe(401);
     expect(await (await daemon.request("environment")).json()).toMatchObject({ directoryPolicy: { mode: "restricted", allowedRoots: [workspace, join(directory, "allowed")] } });
@@ -245,6 +266,19 @@ test("[PKIT-027] bundled daemon authenticates, streams Pi, resumes, bridges tool
     expect((await events("turn-1")).filter(event => event.kind === "transcript_item")).toEqual([
       expect.objectContaining({ item: expect.objectContaining({ text: 'started "pong"' }) }),
     ]);
+    expect((await start("turn-progress", { cwd: project, prompt: "tool-progress" }, true)).status).toBe(200);
+    const live = await until(async () => (await events("turn-progress")).find(event => event.kind === "live_tool" && event.output === "Working"));
+    expect(live).toMatchObject({ callId: "call_progress", subagents: [{ title: "reviewer", status: "running", summary: "Reading fixture", stepCount: 1 }] });
+    expect((await status("turn-progress")).outcome).toBeNull();
+    await writeFile(join(project, "finish-tool"), "");
+    expect((await until(async () => (await status("turn-progress")).outcome ?? undefined)).outcome).toBe("finished");
+    expect((await events("turn-progress")).filter(event => event.kind === "transcript_item")).toMatchObject([
+      { item: { kind: "tool", callId: "call_progress" } },
+      { item: { kind: "result", callId: "call_progress", subagent: { status: "completed", summary: "Done" } } },
+    ]);
+    expect((await start("turn-progress-legacy", { cwd: project, prompt: "tool-progress" })).status).toBe(200);
+    expect((await until(async () => (await status("turn-progress-legacy")).outcome ?? undefined)).outcome).toBe("finished");
+    expect((await events("turn-progress-legacy")).map(event => event.kind)).toEqual(["transcript_item", "transcript_item", "settled"]);
     expect((await start("turn-hook", { cwd: project, sessionId: first.sessionId, prompt: "hook", beforeAgentStart: true })).status).toBe(200);
     const hook = await until(async () => (await events("turn-hook")).find(event => event.kind === "before_agent_start"));
     const hookReply = { callId: hook.callId, result: { output: [{ reference: "request-only fixture" }] } };

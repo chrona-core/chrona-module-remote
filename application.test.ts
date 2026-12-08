@@ -236,7 +236,7 @@ test("[REMOTE-009] cancellation while credentials are pending settles before the
   } finally { gate.release(); }
   await fixture.restart();
   expect(await handle("status", operation)).toMatchObject({ outcome: { outcome: "failed" } });
-  expect(requests).toEqual([]);
+  expect(requests.filter(path => path !== "/v1/health")).toEqual([]);
 });
 
 test("[REMOTE-005] [REMOTE-010] [REMOTE-015] admitted remote inputs and terminal outcomes survive application restart", async () => {
@@ -244,9 +244,13 @@ test("[REMOTE-005] [REMOTE-010] [REMOTE-015] admitted remote inputs and terminal
   const terminal = new Map<string, Outcome>();
   const dispatched: Array<Record<string, unknown>> = [];
   const releases: string[] = [];
-  let refuser = "";
+  let refuser = "", imageSupport = false;
+  const images = [{ mime: "image/png", base64: "Zml4dHVyZQ==" }];
   await using fixture = await createFixture(async (request, url) => {
-    if (url.pathname === "/v1/health") return Response.json(daemonHealth);
+    if (url.pathname === "/v1/health") return Response.json({ ...daemonHealth, ...(imageSupport ? { drivers: [{
+      driver: "pi", label: "Pi", available: true, capabilities: { ...remoteCapabilities, images: true },
+      workspaceRoot: "/remote", directoryPolicy: { mode: "unrestricted", allowedRoots: [] },
+    }] } : {}) });
     if (url.pathname === "/v1/operations/start") {
       const { run } = await request.json();
       dispatched.push(run);
@@ -274,19 +278,28 @@ test("[REMOTE-005] [REMOTE-010] [REMOTE-015] admitted remote inputs and terminal
     providerOptions: { remoteCwd: "/remote/selected" }, tools: [tool] };
   for (const [operationId, patch] of [
     ["stale-revision", { configurationRevision: "stale" }],
-    ["image-rejected", { images: [{ mime: "image/png", base64: "Zml4dHVyZQ==" }] }],
     ["remote-limit", { providerOptions: { remoteCwd: "/".repeat(8193) } }],
   ] as const) {
     expect(await handle("start", { ...start, ...patch, operationId })).toEqual({ operationId });
     expect(await handle("status", { operationId })).toMatchObject({ outcome: { outcome: "unavailable" } });
   }
-  expect(fixture.requests).toEqual([]);
+  expect(registrations.get(providerId)?.capabilities.images).toBe(false);
+  const rejected = { operationId: "image-rejected" };
+  expect(await handle("start", { ...start, ...rejected, images })).toEqual(rejected);
+  const rejectedDeadline = Date.now() + 2000;
+  while (!(await handle("status", rejected)).outcome && Date.now() < rejectedDeadline) await Bun.sleep(20);
+  expect(await handle("status", rejected)).toMatchObject({ outcome: { outcome: "unavailable", error: "The remote Pi daemon does not support image input" } });
+  expect(dispatched).toEqual([]);
+  imageSupport = true;
+  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  expect(registrations.get(providerId)?.capabilities.images).toBe(true);
   for (const value of ["finished", "failed", "timed_out", "unavailable"] as const) {
     const operation = { operationId: `terminal-${value}` };
     const outcome = { outcome: value, sessionId: start.sessionId, error: value === "finished" ? null : "Synthetic failure" };
-    expect(await handle("start", { ...start, ...operation })).toEqual(operation);
-    expect(await handle("start", { ...start, ...operation })).toEqual(operation);
-    await expect(handle("start", { ...start, ...operation, model: "fixture/b" })).rejects.toMatchObject({ code: "conflict" });
+    const input = { ...start, ...operation, ...(value === "finished" ? { images } : {}) };
+    expect(await handle("start", input)).toEqual(operation);
+    expect(await handle("start", input)).toEqual(operation);
+    await expect(handle("start", { ...input, model: "fixture/b" })).rejects.toMatchObject({ code: "conflict" });
     expect(await handle("release", operation)).toEqual({ released: true });
     expect(releases).not.toContain(operation.operationId);
     expect(await handle("status", operation)).toMatchObject({ outcome: null });
@@ -296,6 +309,7 @@ test("[REMOTE-005] [REMOTE-010] [REMOTE-015] admitted remote inputs and terminal
     expect(await handle("status", operation)).toEqual({ ...operation, failure: false, outcome });
   }
   expect(dispatched).toHaveLength(terminal.size);
+  expect(dispatched.find(run => run.operationId === "terminal-finished")?.images).toEqual(images);
   for (const run of dispatched) {
     expect(run).toMatchObject({ cwd: "/remote/selected", sessionId: start.sessionId, model: start.model,
       contextKey: expect.stringMatching(/^[a-f0-9]{64}$/), tools: [{ name: tool.name, description: tool.description, parameters: tool.parameters }] });
@@ -568,7 +582,7 @@ test("[REMOTE-004] health and settings report online, unavailable, and missing m
 });
 
 test("application projects generated daemon capabilities onto public Pi health", async () => {
-  let response: unknown;
+  let response: unknown = daemonHealth;
   await using fixture = await createFixture(() => Response.json(response));
   await fixture.handle("save-host", { ...host, endpoint: fixture.endpoint });
   const capabilities = fc.record({
@@ -617,7 +631,7 @@ test("[REMOTE-012] application routes inspections, uses public model pages and s
   }
   await expect(handle("inspect", { ...route, query: "other" })).rejects.toMatchObject({ code: "invalid" });
   await expect(handle("inspect", { ...route, query: "directories", args: { includeHidden: "true" } })).rejects.toThrow();
-  expect(requests).toEqual([]);
+  expect(requests.filter(path => path !== "/v1/health")).toEqual([]);
   const firstPage = await handle("inspect", { ...route, query: "models" });
   expect(firstPage).toEqual({ query: "models", version: 1, data: { ...modelPage, nextCursor: expect.any(String) } });
   expect(await handle("inspect", { ...route, query: "models", args: { cursor: firstPage.data.nextCursor } })).toMatchObject({ data: { nextCursor: null, models: [] } });
@@ -639,6 +653,7 @@ test("[REMOTE-013] preview references read only the selected host and expire wit
   const path = "/remote/file with spaces.txt";
   let revision = "preview-revision";
   await using fixture = await createFixture((request, url) => {
+    if (url.pathname === "/v1/health") return Response.json(daemonHealth);
     expect(url.searchParams.get("path")).toBe(path);
     if (url.pathname === "/v1/preview") {
       return Response.json(url.searchParams.get("list") === "1" ? { entries: [{ name: "child.txt" }], revision } : { name: "file with spaces.txt", revision });
@@ -682,8 +697,8 @@ test("[REMOTE-013] preview references read only the selected host and expire wit
   const offline = await fetch(offlineRef);
   expect(offline.status).toBe(503);
   expect(await offline.json()).toEqual({ code: "provider_offline" });
-  expect(requests).toEqual(["/v1/preview", "/v1/preview", "/v1/preview/content", "/v1/preview/content"]);
-  expect(alternate.requests).toEqual([]);
+  expect(requests.filter(path => path !== "/v1/health")).toEqual(["/v1/preview", "/v1/preview", "/v1/preview/content", "/v1/preview/content"]);
+  expect(alternate.requests.filter(path => path !== "/v1/health")).toEqual([]);
 });
 
 test("[REMOTE-012] application classifies HTTP errors and settles unsupported operations without dispatch", async () => {
@@ -792,6 +807,11 @@ test("[KERNEL-192] Remote rejects unknown restricted capability and observes a l
     await handle("start", { ...restricted, operationId: mode, runId: mode });
     expect(await waitOutcome(mode)).toMatchObject({ outcome: "unavailable" });
   }
+  const legacyProject = { ...restricted, operationId: "old-project", runId: "old-project",
+    providerOptions: { chronaRestrictedDelegation: true, chronaRestrictedParentRunId: "another-node",
+      remoteCwd: "/project/src", chronaRestrictedRoot: "/project" } };
+  await handle("start", legacyProject);
+  expect(await waitOutcome(legacyProject.operationId)).toMatchObject({ outcome: "unavailable" });
   expect(restrictedStarts).toEqual([]);
   capability = "current";
   await handle("start", { ...restricted, operationId: "changed", runId: "changed" });

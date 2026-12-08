@@ -103,7 +103,9 @@ export default () => writeFileSync(${JSON.stringify(ambient)}, 'ambient extensio
   const parentDir = join(root, "parent-sessions");
   const remoteCwd = join(workspace, "contexts", digestOf(parentDir));
   await mkdir(remoteCwd, { recursive: true });
-  for (const directory of [cwd, remoteCwd]) {
+  const projectCwd = join(workspace, "project", "src");
+  await mkdir(projectCwd, { recursive: true });
+  for (const directory of [cwd, remoteCwd, projectCwd]) {
     await writeFile(join(directory, "AGENTS.md"), "ambient context must be omitted from restricted requests");
   }
   await remote.handle("start", { ...base, operationId: "parent", runId: "parent", sessionDir: parentDir,
@@ -113,7 +115,7 @@ export default () => writeFileSync(${JSON.stringify(ambient)}, 'ambient extensio
   await rm(ambient);
   const tool = { name: "m_fixture_echo", description: "Echo", reference: crypto.randomUUID(),
     parameters: { type: "object", properties: { value: { type: "string" } } } };
-  for (const path of ["local", "remote"] as const) {
+  for (const path of ["local", "remote", "remote-project"] as const) {
     for (const [suffix, tools] of [["tool", [tool]], ["empty", []], ["stop", []]] as const) {
       const operationId = `${path}-${suffix}`, sessionDir = join(root, operationId);
       const start = { ...base, operationId, runId: operationId, sessionDir, prompt: operationId, tools,
@@ -122,8 +124,11 @@ export default () => writeFileSync(${JSON.stringify(ambient)}, 'ambient extensio
       if (path === "local") {
         await local.handle("start", { ...start, configurationRevision: revisions.get("pi") }, kernel);
       } else {
-        await remote.handle("start", { ...start, providerId, configurationRevision: revisions.get(providerId),
-          providerOptions: { ...start.providerOptions, chronaRestrictedParentRunId: "parent" } });
+        const targetOptions = path === "remote-project"
+          ? { chronaRestrictedParentRunId: "parent-on-another-node", remoteCwd: projectCwd, chronaRestrictedRoot: join(workspace, "project"), model: base.model }
+          : { chronaRestrictedParentRunId: "parent" };
+        await remote.handle("start", { ...start, ...(path === "remote-project" ? { model: undefined } : {}),
+          providerId, configurationRevision: revisions.get(providerId), providerOptions: { ...start.providerOptions, ...targetOptions } });
       }
       if (suffix === "stop") {
         await waitFor(async () => modelRequests.find(value => value.prompt === operationId));
@@ -137,10 +142,11 @@ export default () => writeFileSync(${JSON.stringify(ambient)}, 'ambient extensio
       const requests = modelRequests.filter(value => value.prompt === operationId);
       expect(requests.map(value => value.tools)).toEqual(suffix === "tool" ? [[tool.name], [tool.name]] : [[]]);
       expect(requests.every(value => !value.body.includes("ambient context must be omitted"))).toBe(true);
+      if (path === "remote-project") expect(requests[0]!.body).toContain(projectCwd);
       if (suffix === "tool") expect(requests[1]!.body).toContain("approved fixture reply");
     }
   }
-  expect(delegated).toEqual(Array.from({ length: 2 }, () => ({ reference: tool.reference, args: { value: "ping" }, key: "fixture-tool" })));
+  expect(delegated).toEqual(Array.from({ length: 3 }, () => ({ reference: tool.reference, args: { value: "ping" }, key: "fixture-tool" })));
   expect(await Bun.file(ambient).exists()).toBe(false);
   endParent.resolve();
   await waitFor(async () => remoteStatus.parse(await remote.handle("status", { operationId: "parent" })).outcome ?? undefined);

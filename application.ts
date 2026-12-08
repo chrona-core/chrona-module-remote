@@ -6,9 +6,10 @@ import { agentHookContribution, type AgentProviderRegistration, type providerMod
 import {
   createModelCache, createRemoteClient, digestOf, openTranscriptStore, ProviderError,
    redact, redactTranscript, remoteOutcome, remoteRun, runtimeBridge, syncProviders,
-  type RemoteEvent, type RemoteRun, type RuntimeCall, type ToolResult,
+  type RemoteEvent, type RemoteHealth, type RemoteRun, type RuntimeCall, type ToolResult,
 } from "../chrona-provider-kit/src";
 import { directoryArgs, fileReadArgs, operationId as operationIdSchema, restrictedRun } from "../chrona-provider-kit/src/transport/remote-protocol";
+import { attachPiSubagents } from "../chrona-provider-kit/src/drivers/pi/adapter/subagent-transcript";
 import { createPreviewBridge, previewRequest } from "../chrona-provider-kit/src/transport/preview-bridge";
 import { openHosts, providerId, revision, secretName, type Host } from "./hosts-config";
 import { endpoints, inject, inspectInput, settingsInput, startInput, transcriptInput } from "./schema";
@@ -16,9 +17,10 @@ import { endpoints, inject, inspectInput, settingsInput, startInput, transcriptI
 type Start = z.infer<typeof startInput>;
 type Operation = { operationId: string; slug: string; endpoint: string; directory: string; digest: string; seq: number; dispatched: number; restricted: number; stopping: number; outcome: string | null };
 type PendingTool = { operationId: string; callId: string; event: string; result: string | null };
-type Live = { callbacks: string; tools: NonNullable<Start["tools"]>; partial?: string } & (
-  { run: RemoteRun; parentOperationId?: undefined } |
-  { run: z.infer<typeof restrictedRun>; parentOperationId: string; configurationRevision: string }
+type ToolProgress = Extract<RemoteEvent, { kind: "live_tool" }>;
+type Live = { callbacks: string; tools: NonNullable<Start["tools"]>; partial?: string; progress?: Map<string, ToolProgress> } & (
+  { run: RemoteRun; restriction?: undefined } |
+  { run: z.infer<typeof restrictedRun>; restriction: { parentOperationId: string } | { projectRoot: string }; configurationRevision: string }
 );
 type ModelsData = z.infer<typeof providerModelsV1>;
 const deterministicToolCodes = new Set(["invalid", "not_found", "conflict", "failed", "unavailable"]);
@@ -31,9 +33,11 @@ const wait = (delay: number, signal: AbortSignal) => new Promise<void>(resolve =
   if (signal.aborted) wake();
 });
 
-function declaration(host: Host): AgentProviderRegistration {
+const acceptsImages = (health?: RemoteHealth | null) => health?.drivers?.some(driver => driver.driver === "pi" && driver.available && driver.capabilities.images) === true;
+
+function declaration(host: Host, images: boolean): AgentProviderRegistration {
   return { id: providerId(host), name: `${host.name.slice(0, 95)} · Pi`, protocolVersion: 1,
-    capabilities: { conversation: true, completion: false, native: false, images: false, interactions: false, resume: true,
+    capabilities: { conversation: true, completion: false, native: false, images, interactions: false, resume: true,
       liveTranscript: true, restrictedDelegation: true, remote: true },
     endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", ...(host.removed ? {} : { inspect: "inspect" }) },
     inspections: host.removed ? undefined : ["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider", version: 1 })), configuration: { tool: "settings", revision: revision(host) },
@@ -86,7 +90,11 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     return pending;
   }
   async function sync(changed?: string) {
-    const failures = await syncProviders(hosts.list().map(declaration), args => call("agent.register", args));
+    const providers = await Promise.all(hosts.list().map(async host => {
+      const health = host.enabled && !host.removed ? await client(host).then(({ remote }) => remote.health()).catch(() => null) : null;
+      return declaration(host, acceptsImages(health));
+    }));
+    const failures = await syncProviders(providers, args => call("agent.register", args));
     registrationDirty = failures.some(({ error }) => !(error && typeof error === "object" && "code" in error && error.code === "conflict"));
     for (const { error } of failures) log("host_registration_failed", error, "Local Chrona could not register the provider");
     if (changed && failures.some(({ id }) => id === changed)) throw new ProviderError("conflict", "Host was saved locally but its provider registration failed");
@@ -212,19 +220,21 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
             await remote.abort(id, Boolean(current.restricted));
           } else if (launchPending && binding) {
             let capability: Awaited<ReturnType<typeof remote.restrictedConversation>> | undefined;
-            if (binding.parentOperationId !== undefined) {
+            if (binding.restriction) {
+              const parentId = "parentOperationId" in binding.restriction ? binding.restriction.parentOperationId : undefined;
               try {
-                capability = await remote.restrictedConversation(binding.parentOperationId);
+                capability = await remote.restrictedConversation(parentId);
               } catch (error) {
                 log("restricted_capability_unavailable", error);
                 if (!operation(id).outcome) await settleLocally(current, { outcome: "unavailable", sessionId: null,
-                  error: "Remote daemon could not verify restricted conversation support for the parent" }, binding);
+                  error: "Remote daemon could not verify support for the requested restricted conversation" }, binding);
                 return;
               }
               const host = hosts.get(current.slug);
-              const parent = find.get(binding.parentOperationId);
+              const parent = parentId ? find.get(parentId) : null;
+              const parentUnavailable = parentId && (!parent || parent.stopping || parent.outcome);
               if (stopping.signal.aborted || operation(id).outcome) return;
-              if (!host?.enabled || revision(host) !== binding.configurationRevision || !parent || parent.stopping || parent.outcome ||
+              if (!host?.enabled || revision(host) !== binding.configurationRevision || parentUnavailable ||
                   Date.parse(binding.run.deadline) <= Date.now()) {
                 await settleLocally(current, { outcome: "unavailable", sessionId: null,
                   error: "Remote restricted conversation binding or deadline changed" }, binding);
@@ -235,11 +245,14 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
             }
             if (!dispatch.run(id).changes) continue;
             try {
-              if (binding.parentOperationId !== undefined) {
+              if (binding.restriction) {
                 if (!capability) throw new ProviderError("forbidden", "Restricted conversation capability is unavailable");
-                await remote.startRestricted(binding.run, { ...capability, parentOperationId: binding.parentOperationId });
+                await remote.startRestricted(binding.run, { ...capability, ...binding.restriction });
               } else {
                 const health = await remote.health().catch(error => { log("hook_capability_unavailable", error); return null; });
+                if (binding.run.images?.length && !acceptsImages(health)) {
+                  throw new ProviderError("invalid", "The remote Pi daemon does not support image input");
+                }
                 await remote.start({ ...binding.run, ...(health?.beforeAgentStart ? { beforeAgentStart: true } : {}) });
               }
             }
@@ -287,6 +300,14 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
             } else if (event.kind === "live_partial") {
               if (binding) binding.partial = redact(event.text, [token], 24_000);
               checkpoint.run(seq, null, null, id);
+            } else if (event.kind === "live_tool") {
+              if (binding) {
+                const progress = binding.progress ??= new Map();
+                progress.delete(event.callId);
+                if (event.output || event.subagents?.length) progress.set(event.callId, event);
+                if (progress.size > 32) progress.delete(progress.keys().next().value!);
+              }
+              checkpoint.run(seq, null, null, id);
             } else if (event.kind === "tool_call") {
               if (!observed.outcome && !operation(id).stopping) {
                 recordToolCall.immediate(id, seq, event);
@@ -331,15 +352,16 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       follow(operationId);
       return { operationId };
     }
-    const { remoteCwd, chronaRestrictedDelegation, chronaRestrictedParentRunId, ...options } = providerOptions ?? {};
+    const { model: modelOverride, remoteCwd, chronaRestrictedDelegation, chronaRestrictedParentRunId, chronaRestrictedRoot, ...options } = providerOptions ?? {};
     const restricted = Object.hasOwn(providerOptions ?? {}, "chronaRestrictedDelegation") ||
-      Object.hasOwn(providerOptions ?? {}, "chronaRestrictedParentRunId");
+      Object.hasOwn(providerOptions ?? {}, "chronaRestrictedParentRunId") || Object.hasOwn(providerOptions ?? {}, "chronaRestrictedRoot");
     const parentId = operationIdSchema.safeParse(chronaRestrictedParentRunId);
     const boundary = restricted ? "\n\nExecution environment: Only the supplied Chrona tools are available. Do not pass remote paths as local Chrona paths."
       : "\n\nExecution environment: Native bash/read/write/edit operate on the remote Pi host. All m_* tools run on the local Chrona host. The two filesystems are separate. Do not pass remote paths as local Chrona paths.";
     const author = !restricted && tools.some(tool => tool.name.startsWith("m_author_")) ? "\nFor Chrona module authoring, omit to in m_author_template to receive starter files inline. When the selected files are available in a local workspace, call m_author_submit with top-level item and material, using the absolute local path as material.from. For material already imported into Author, m_author_validate takes top-level path and runTests. Native tools on this remote host cannot write the local build directory." : "";
     const request = { operationId, cwd: remoteCwd, contextKey: digestOf(sessionDir), sessionId, deadline, prompt,
-      systemPrompt: `${systemPrompt}${boundary}${author}`, model, providerOptions: providerOptions ? options : undefined, tools: tools.map(({ reference: _reference, ...tool }) => tool) };
+      systemPrompt: `${systemPrompt}${boundary}${author}`, model: model ?? modelOverride, providerOptions: providerOptions ? options : undefined,
+      ...(input.images?.length ? { images: input.images } : {}), tools: tools.map(({ reference: _reference, ...tool }) => tool) };
     return change(async () => {
       const host = findHost(input.providerId);
       const prior = find.get(operationId);
@@ -347,16 +369,22 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       if (!prior) {
         insert.run(operationId, host?.slug ?? "", host?.endpoint ?? "", sessionDir, digest, Number(restricted));
         let error: string | undefined;
-        if (!host?.enabled || host.removed || revision(host) !== input.configurationRevision || input.images?.length) {
+        if (!host?.enabled || host.removed || revision(host) !== input.configurationRevision) {
           error = "Remote host configuration changed or the input is unsupported";
+        } else if (modelOverride !== undefined && (typeof modelOverride !== "string" || model && modelOverride !== model)) {
+          error = "Remote model conflicts with the admitted model or is invalid";
         } else if (restricted) {
           const run = restrictedRun.safeParse({ ...request, beforeAgentStart: true });
           const parent = parentId.success ? find.get(parentId.data) : null;
-          if (chronaRestrictedDelegation !== true || !parentId.success || !run.success || input.resources !== "minimal" ||
-              !parent?.dispatched || parent.stopping || parent.outcome || parent.slug !== host.slug || parent.endpoint !== host.endpoint) {
-            error = "Restricted conversation requires a valid request and a live parent on the same remote host";
+          const project = z.string().min(1).max(8192).safeParse(chronaRestrictedRoot);
+          const restriction = chronaRestrictedRoot !== undefined
+            ? (project.success && run.success && run.data.cwd ? { projectRoot: project.data } : undefined)
+            : (parentId.success && parent?.dispatched && !parent.stopping && !parent.outcome && parent.slug === host.slug && parent.endpoint === host.endpoint
+              ? { parentOperationId: parentId.data } : undefined);
+          if (chronaRestrictedDelegation !== true || !parentId.success || !run.success || input.resources !== "minimal" || !restriction) {
+            error = "Restricted conversation requires an authorized project or a live parent on the same remote host";
           } else {
-            live.set(operationId, { callbacks, tools, run: run.data, parentOperationId: parentId.data, configurationRevision: input.configurationRevision });
+            live.set(operationId, { callbacks, tools, run: run.data, restriction, configurationRevision: input.configurationRevision });
           }
         } else {
           const run = remoteRun.safeParse(request);
@@ -412,10 +440,28 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     const store = openTranscriptStore(input.sessionDir);
     try {
       if (input.page) return store.page(input.limit, input.cursor);
-      const partial = input.runId ? live.get(input.runId)?.partial : undefined;
-      if (!partial || !input.runId) return store.tail(input.limit);
-      const tail = input.limit > 1 ? store.tail(input.limit - 1) : [];
-      return [...tail, { id: input.runId, at: new Date().toISOString(), kind: "text" as const, text: partial.slice(0, 24_000), partial: true as const }];
+      const binding = input.runId ? live.get(input.runId) : undefined;
+      const partial = binding?.partial;
+      const limit = input.limit - (partial ? 1 : 0);
+      const tail = limit ? store.tail(limit) : [];
+      const results = new Map<string, NonNullable<ToolProgress['subagents']>>();
+      for (const item of tail) {
+        if (item.kind !== "result" || !item.callId) continue;
+        const key = item.subagent?.batchId ?? item.callId;
+        const children = results.get(key) ?? [];
+        if (item.subagent) children.push(item.subagent);
+        results.set(key, children);
+      }
+      const items = tail.flatMap(item => {
+        if (item.kind !== "tool" || !item.callId) return [item];
+        const finished = results.get(item.callId);
+        const progress = finished ? undefined : binding?.progress?.get(item.callId);
+        const subagents = finished ?? progress?.subagents;
+        if (subagents?.length) return attachPiSubagents(item, subagents);
+        return [progress?.output ? { ...item, output: progress.output } : item];
+      }).slice(-limit);
+      if (partial && input.runId) items.push({ id: input.runId, at: new Date().toISOString(), kind: "text", text: partial, partial: true });
+      return items;
     } finally { store.close(); }
   }
   async function settingsView() {
