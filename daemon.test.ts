@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { digestOf, eventFrame, type RemoteRun, type ToolResult } from "../chrona-provider-kit/src";
@@ -32,7 +32,7 @@ for await (const line of input) {
   else if (c.type === 'get_session_stats') reply(c, { tokens: { total: 0 } });
   else if (c.type === 'get_available_models') reply(c, { models: [model] });
   else if (c.type === 'get_available_thinking_levels') reply(c, { levels: ['low', 'high'] });
-  else if (c.type === 'prompt' && c.streamingBehavior) { reply(c); }
+  else if (c.type === 'prompt' && c.streamingBehavior && streaming) { reply(c); }
   else if (c.type === 'prompt') {
     reply(c);
     if (c.message === 'verify-image' && JSON.stringify(c.images) !== JSON.stringify([{ type: 'image', data: 'Zml4dHVyZQ==', mimeType: 'image/png' }])) process.exit(9);
@@ -42,7 +42,11 @@ for await (const line of input) {
       reference = hooks.get('context')({ messages: [] })?.messages.some(message => message.content.includes('request-only fixture')) === true;
     }
     streaming = true; emit({ type: 'agent_start' });
-    if (c.message === 'hang') { hanging = true; process.on('SIGTERM', () => {}); continue; }
+    if (c.message === 'hang') {
+      hanging = true; process.on('SIGTERM', () => {});
+      appendFileSync(join(process.cwd(), 'hang-pids'), process.pid + '\\n');
+      continue;
+    }
     const resumed = existsSync(file);
     if (!resumed) {
       appendFileSync(file, JSON.stringify({ type: 'session', version: 3, id, cwd: process.cwd() }) + '\\n');
@@ -54,6 +58,32 @@ for await (const line of input) {
       }
     }
     void (async () => {
+      if (c.message === 'async-wake') {
+        const save = text => {
+          const message = { role: 'assistant', content: [{ type: 'text', text }] };
+          appendFileSync(file, JSON.stringify({ type: 'message', timestamp: new Date().toISOString(), message }) + '\\n');
+          emit({ type: 'message_end', message });
+        };
+        const toolCallId = 'async-tool', toolName = 'subagent', args = { agent: 'reviewer', task: 'Review the fixture', async: true };
+        const append = entry => appendFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), ...entry }) + '\\n');
+        appendFileSync(join(process.cwd(), 'pi-pids'), process.pid + '\\n');
+        append({ type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: toolCallId, name: toolName, arguments: args }] } });
+        emit({ type: 'tool_execution_start', toolCallId, toolName, args });
+        const result = { content: [{ type: 'text', text: 'Async: reviewer [async-child]' }], details: { mode: 'single', asyncId: 'async-child', results: [] } };
+        append({ type: 'message', message: { role: 'toolResult', toolCallId, toolName, ...result } });
+        emit({ type: 'tool_execution_end', toolName, toolCallId, result, isError: false });
+        save('Parent reply');
+        streaming = false; emit({ type: 'agent_end' }); emit({ type: 'agent_settled' });
+        while (!existsSync(join(process.cwd(), 'finish-child'))) await Bun.sleep(25);
+        streaming = true; emit({ type: 'agent_start' });
+        const notice = { customType: 'subagent-notify', content: 'Background task completed: **reviewer**\\n\\nReview ready', details: { runs: [{ runId: 'async-child', agent: 'reviewer', status: 'completed' }] } };
+        append({ type: 'custom_message', ...notice });
+        emit({ type: 'message_start', message: { role: 'custom', ...notice } });
+        appendFileSync(join(process.cwd(), 'pi-pids'), process.pid + '\\n');
+        save('Child result handled');
+        streaming = false; emit({ type: 'agent_end' }); emit({ type: 'agent_settled' });
+        return;
+      }
       if (c.message === 'tool-progress') {
         const toolCallId = 'call_progress', toolName = 'subagent', args = { agent: 'reviewer', task: 'Inspect fixture' };
         const save = message => appendFileSync(file, JSON.stringify({ type: 'message', timestamp: new Date().toISOString(), message }) + '\\n');
@@ -70,6 +100,7 @@ for await (const line of input) {
         streaming = false; emit({ type: 'agent_end' }); emit({ type: 'agent_settled' });
         return;
       }
+      if (c.message === 'verify-reuse') appendFileSync(join(process.cwd(), 'pi-pids'), process.pid + '\\n');
       if (c.message === 'many') {
         for (let i = 1; i <= 320; i++) {
           const message = { role: 'assistant', content: [{ type: 'text', text: 'step-' + i }] };
@@ -167,8 +198,10 @@ test("[REMOTE-014] built daemon exposes an authenticated TLS listener and report
   }
 }, 15_000);
 
-test("[PKIT-027] bundled daemon authenticates, streams Pi, resumes, bridges tools and reconciles stop evidence", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "chrona-remote-daemon-test-"));
+test("[PKIT-027] [REMOTE-009] [REMOTE-011] bundled daemon streams Pi, resumes and reconciles stops within the native scope", async () => {
+  const darwin = process.platform === "darwin";
+  const parked = darwin ? {} : { stopEvidence: "provider_idle" };
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "chrona-remote-daemon-test-")));
   const command = join(directory, "pi"), profile = join(directory, "profile"), workspace = join(directory, "workspace");
   await mkdir(profile);
   await writeFile(command, fake, { mode: 0o700 });
@@ -176,8 +209,11 @@ test("[PKIT-027] bundled daemon authenticates, streams Pi, resumes, bridges tool
   await mkdir(join(project, ".git"), { recursive: true });
   await symlink(profile, join(directory, "allowed", "escape"));
   await buildDaemon(directory);
+  const idleClock = join(directory, "idle-clock.js");
+  await writeFile(idleClock, `const schedule = globalThis.setTimeout;
+    globalThis.setTimeout = Object.assign((callback, delay, ...args) => schedule(callback, delay === 120_000 ? 1_500 : delay, ...args), schedule);`);
   const launch = async () => {
-    const child = Bun.spawn([process.execPath, join(directory, "daemon.js"), "--listen", "127.0.0.1:0", "--workspace", workspace,
+    const child = Bun.spawn([process.execPath, "--preload", idleClock, join(directory, "daemon.js"), "--listen", "127.0.0.1:0", "--workspace", workspace,
       "--allow-root", join(directory, "allowed"), "--pi-profile", profile, "--pi", command, "--pi-version", "0.85.0"], { env: { PATH: process.env.PATH, HOME: directory, CHRONA_REMOTE_TOKEN: token }, stdout: "pipe", stderr: "inherit" });
     try {
       const reader = child.stdout.getReader();
@@ -197,7 +233,7 @@ test("[PKIT-027] bundled daemon authenticates, streams Pi, resumes, bridges tool
   const status = async (id: string) => {
     const response = await daemon.request(`operations/${id}/status`);
     if (!response.ok) throw new Error(`Status returned ${response.status}`);
-    return await response.json() as { outcome: { outcome: string; sessionId: string; error: string | null } | null };
+    return await response.json() as { outcome: { outcome: string; sessionId: string; error: string | null; stopEvidence?: string } | null };
   };
   const events = async (id: string) => {
     const collected = [];
@@ -292,6 +328,45 @@ test("[PKIT-027] bundled daemon authenticates, streams Pi, resumes, bridges tool
     expect((await events("turn-2")).filter(event => event.kind === "transcript_item")).toEqual([
       expect.objectContaining({ item: expect.objectContaining({ text: "resumed hello" }) }),
     ]);
+    expect((await start("turn-wake", { cwd: project, sessionId: first.sessionId, prompt: "async-wake" })).status).toBe(200);
+    await until(async () => (await events("turn-wake")).find(event => event.kind === "transcript_item" && event.item.kind === "text" && event.item.text === "Parent reply"));
+    expect((await status("turn-wake")).outcome).toBeNull();
+    expect(await events("turn-wake")).toContainEqual(expect.objectContaining({ kind: "transcript_item", item: expect.objectContaining({
+      kind: "result", callId: "async-tool", subagent: expect.objectContaining({ id: "async-child", status: "running", prompt: "Review the fixture" }),
+    }) }));
+    const pid = Number((await readFile(join(project, "pi-pids"), "utf8")).trim());
+    expect(pid).toBeGreaterThan(0);
+    expect(() => process.kill(pid, 0)).not.toThrow();
+    await writeFile(join(project, "finish-child"), "");
+    expect(await until(async () => (await status("turn-wake")).outcome ?? undefined)).toMatchObject({ outcome: "finished", ...parked });
+    expect(await events("turn-wake")).toContainEqual(expect.objectContaining({ item: expect.objectContaining({ text: "Child result handled" }) }));
+    expect(await events("turn-wake")).toContainEqual(expect.objectContaining({ kind: "transcript_item", item: expect.objectContaining({
+      kind: "result", subagent: expect.objectContaining({ id: "async-child", status: "completed", summary: "Review ready", prompt: "Review the fixture" }),
+    }) }));
+    expect((await start("turn-reuse", { cwd: project, sessionId: first.sessionId, prompt: "verify-reuse" })).status).toBe(200);
+    const nextTurn = await until(async () => (await status("turn-reuse")).outcome ?? undefined);
+    expect(nextTurn).toMatchObject({ outcome: "finished", sessionId: first.sessionId, ...parked });
+    const [parentPid, wakePid, nextPid] = (await readFile(join(project, "pi-pids"), "utf8")).trim().split("\n").map(Number);
+    expect([parentPid, wakePid]).toEqual([pid, pid]);
+    if (darwin) {
+      expect(nextTurn.stopEvidence).toBeUndefined();
+      expect(nextPid).not.toBe(pid);
+      expect(() => process.kill(nextPid, 0)).toThrow();
+    } else expect(nextPid).toBe(pid);
+    expect((await daemon.request("operations/turn-reuse/abort", {})).status).toBe(200);
+    expect((await status("turn-reuse")).outcome?.stopEvidence).toBeUndefined();
+    expect(() => process.kill(pid, 0)).toThrow();
+    if (!darwin) {
+      expect((await start("idle-exit", { cwd: project, sessionId: first.sessionId, prompt: "verify-reuse" })).status).toBe(200);
+      expect(await until(async () => (await status("idle-exit")).outcome ?? undefined)).toMatchObject({ sessionId: first.sessionId, stopEvidence: "provider_idle" });
+      const idlePid = Number((await readFile(join(project, "pi-pids"), "utf8")).trim().split("\n").at(-1));
+      expect(idlePid).toBeGreaterThan(0);
+      expect(() => process.kill(idlePid, 0)).not.toThrow();
+      await until(async () => {
+        try { process.kill(idlePid, 0); return undefined; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return true; throw error; }
+      });
+    }
     expect((await start("turn-many", { cwd: project, sessionId: first.sessionId, prompt: "many" })).status).toBe(200);
     expect((await until(async () => (await status("turn-many")).outcome ?? undefined)).outcome).toBe("finished");
     const manyEvents = await events("turn-many");
@@ -308,22 +383,43 @@ test("[PKIT-027] bundled daemon authenticates, streams Pi, resumes, bridges tool
     expect((await daemon.request("operations/aborted/restricted-conversation")).status).toBe(403);
     expect((await daemon.request("operations/aborted/abort", {})).status).toBe(200);
     expect((await until(async () => (await status("aborted")).outcome ?? undefined)).outcome).toBe("failed");
-    expect((await start("restart", { prompt: "hang" })).status).toBe(200);
-    await until(async () => (await daemon.request("operations/restart/inject", { message: "steer" })).ok ? true : undefined);
+    expect((await start("restart-base")).status).toBe(200);
+    const base = await until(async () => (await status("restart-base")).outcome ?? undefined);
+    expect(base).toMatchObject({ outcome: "finished", ...parked });
+    const resumed = { prompt: "hang", sessionId: base.sessionId };
+    const hangs = join(workspace, "contexts", "a".repeat(64), "hang-pids");
+    await writeFile(hangs, "");
+    expect((await start("restart", resumed)).status).toBe(200);
+    const restartPid = await until(async () => Number((await readFile(hangs, "utf8")).trim()) || undefined);
+    expect(() => process.kill(restartPid, 0)).not.toThrow();
     daemon.child.kill("SIGKILL");
     await daemon.child.exited;
     const journal = new Database(join(workspace, ".remote-agent-daemon", "operations.sqlite"));
+    expect(journal.query("SELECT launch_id FROM operations WHERE id = 'restart'").get()).toEqual({ launch_id: darwin ? "restart" : "restart-base" });
     const interrupted: RemoteRun = { operationId: "before-guardian", contextKey: "a".repeat(64), deadline: null, sessionId: null, prompt: "hello", systemPrompt: "", tools: [] };
     journal.query("INSERT INTO operations (id, digest, launched) VALUES (?, ?, 1)").run(interrupted.operationId, digestOf(interrupted));
     journal.close();
     daemon = await launch();
-    expect((await status("before-guardian")).outcome?.error).toBe("Daemon restarted before Pi launched");
     expect((await start("before-guardian")).status).toBe(200);
-    expect((await status("before-guardian")).outcome?.error).toBe("Daemon restarted before Pi launched");
-    const recovered = await until(async () => (await status("restart")).outcome ?? undefined);
-    expect(recovered.error).toContain("descendants are confirmed stopped");
-    expect((await start("restart", { prompt: "hang" })).status).toBe(200);
-    expect((await status("restart")).outcome).toEqual(recovered);
+    if (darwin) {
+      await until(async () => {
+        try { process.kill(restartPid, 0); return undefined; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return true; throw error; }
+      });
+      expect(await readdir(join(workspace, ".remote-agent-daemon", "receipts"))).toEqual([]);
+      expect((await status("before-guardian")).outcome).toBeNull();
+      expect((await start("restart", resumed)).status).toBe(200);
+      expect((await status("restart")).outcome).toBeNull();
+      expect((await daemon.request("operations/restart/abort", {})).status).toBe(503);
+      expect((await daemon.request("operations/restart/release", {})).status).toBe(409);
+      expect((await readFile(hangs, "utf8")).trim()).toBe(String(restartPid));
+    } else {
+      expect((await status("before-guardian")).outcome?.error).toBe("Daemon restarted before Pi launched");
+      const recovered = await until(async () => (await status("restart")).outcome ?? undefined);
+      expect(recovered.error).toContain("descendants are confirmed stopped");
+      expect((await start("restart", resumed)).status).toBe(200);
+      expect((await status("restart")).outcome).toEqual(recovered);
+    }
   } finally {
     daemon.child.kill();
     await daemon.child.exited;

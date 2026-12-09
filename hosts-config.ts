@@ -19,6 +19,9 @@ export const revision = (host: Host) => digestOf(host);
 export function openHosts(path: string, active: (slug: string) => boolean) {
   const db = new Database(path, { create: true, strict: true });
   db.exec("PRAGMA synchronous = FULL; CREATE TABLE IF NOT EXISTS hosts (slug TEXT PRIMARY KEY, host TEXT NOT NULL)");
+  db.exec("CREATE TABLE IF NOT EXISTS codex_hosts (slug TEXT PRIMARY KEY)");
+  const knownCodex = db.query<{ slug: string }, [string]>("SELECT slug FROM codex_hosts WHERE slug = ?");
+  const rememberCodex = db.query("INSERT OR IGNORE INTO codex_hosts (slug) VALUES (?)");
   const all = db.query<{ host: string }, []>("SELECT host FROM hosts ORDER BY slug");
   const bySlug = db.query<{ host: string }, [string]>("SELECT host FROM hosts WHERE slug = ?");
   const save = db.query("INSERT INTO hosts VALUES (?, ?) ON CONFLICT(slug) DO UPDATE SET host = excluded.host");
@@ -27,6 +30,8 @@ export function openHosts(path: string, active: (slug: string) => boolean) {
   const get = (key: string) => { const row = bySlug.get(key); return row ? decode(row) : undefined; };
   return {
     list, get,
+    hasCodex: (slug: string) => knownCodex.get(slug) !== null,
+    rememberCodex: (slug: string) => rememberCodex.run(slug),
     put(raw: z.input<typeof hostInput>) {
       const host = { ...hostInput.parse(raw), removed: false };
       const prior = get(host.slug);

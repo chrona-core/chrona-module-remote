@@ -8,14 +8,14 @@ import {
    redact, redactTranscript, remoteOutcome, remoteRun, runtimeBridge, syncProviders,
   type RemoteEvent, type RemoteHealth, type RemoteRun, type RuntimeCall, type ToolResult,
 } from "../chrona-provider-kit/src";
-import { directoryArgs, fileReadArgs, operationId as operationIdSchema, restrictedRun } from "../chrona-provider-kit/src/transport/remote-protocol";
+import { directoryArgs, driverLabels, fileReadArgs, operationId as operationIdSchema, restrictedRun, type RemoteDriver } from "../chrona-provider-kit/src/transport/remote-protocol";
 import { attachPiSubagents } from "../chrona-provider-kit/src/drivers/pi/adapter/subagent-transcript";
 import { createPreviewBridge, previewRequest } from "../chrona-provider-kit/src/transport/preview-bridge";
 import { openHosts, providerId, revision, secretName, type Host } from "./hosts-config";
 import { endpoints, inject, inspectInput, settingsInput, startInput, transcriptInput } from "./schema";
 
 type Start = z.infer<typeof startInput>;
-type Operation = { operationId: string; slug: string; endpoint: string; directory: string; digest: string; seq: number; dispatched: number; restricted: number; stopping: number; outcome: string | null };
+type Operation = { operationId: string; slug: string; endpoint: string; driver: RemoteDriver; directory: string; digest: string; seq: number; dispatched: number; restricted: number; stopping: number; outcome: string | null };
 type PendingTool = { operationId: string; callId: string; event: string; result: string | null };
 type ToolProgress = Extract<RemoteEvent, { kind: "live_tool" }>;
 type Live = { callbacks: string; tools: NonNullable<Start["tools"]>; partial?: string; progress?: Map<string, ToolProgress> } & (
@@ -24,7 +24,8 @@ type Live = { callbacks: string; tools: NonNullable<Start["tools"]>; partial?: s
 );
 type ModelsData = z.infer<typeof providerModelsV1>;
 const deterministicToolCodes = new Set(["invalid", "not_found", "conflict", "failed", "unavailable"]);
-const unavailable = (error: string) => ({ name: "Pi", supportsRunModel: true, complete: false, available: false, sandboxed: false, error });
+const unavailable = (error: string, driver: RemoteDriver) => ({ name: driverLabels[driver], supportsRunModel: true, complete: false, available: false, sandboxed: false, error });
+const driverFor = (id: string): RemoteDriver => id.endsWith("-codex") ? "codex" : "pi";
 const explain = (error: unknown) => error instanceof ProviderError ? error.message : "Remote daemon did not respond";
 const wait = (delay: number, signal: AbortSignal) => new Promise<void>(resolve => {
   const timer = setTimeout(wake, delay);
@@ -35,10 +36,11 @@ const wait = (delay: number, signal: AbortSignal) => new Promise<void>(resolve =
 
 const acceptsImages = (health?: RemoteHealth | null) => health?.drivers?.some(driver => driver.driver === "pi" && driver.available && driver.capabilities.images) === true;
 
-function declaration(host: Host, images: boolean): AgentProviderRegistration {
-  return { id: providerId(host), name: `${host.name.slice(0, 95)} · Pi`, protocolVersion: 1,
+function declaration(host: Host, driver: RemoteDriver, images: boolean): AgentProviderRegistration {
+  const label = driverLabels[driver];
+  return { id: providerId(host, driver), name: `${host.name.slice(0, 97 - label.length)} · ${label}`, protocolVersion: 1,
     capabilities: { conversation: true, completion: false, native: false, images, interactions: false, resume: true,
-      liveTranscript: true, restrictedDelegation: true, remote: true },
+      liveTranscript: true, ...(driver === "pi" && { restrictedDelegation: true }), remote: true },
     endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", ...(host.removed ? {} : { inspect: "inspect" }) },
     inspections: host.removed ? undefined : ["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider", version: 1 })), configuration: { tool: "settings", revision: revision(host) },
   };
@@ -56,10 +58,11 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   if (!columns.some(column => column.name === "dispatched")) db.exec("ALTER TABLE runs ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 1");
   if (!columns.some(column => column.name === "stopping")) db.exec("ALTER TABLE runs ADD COLUMN stopping INTEGER NOT NULL DEFAULT 0");
   if (!columns.some(column => column.name === "restricted")) db.exec("ALTER TABLE runs ADD COLUMN restricted INTEGER NOT NULL DEFAULT 0");
+  if (!columns.some(column => column.name === "driver")) db.exec("ALTER TABLE runs ADD COLUMN driver TEXT NOT NULL DEFAULT 'pi'");
   const find = db.query<Operation, [string]>("SELECT * FROM runs WHERE operationId = ?");
   const active = db.query<{ slug: string }, [string]>("SELECT slug FROM runs WHERE slug = ? AND outcome IS NULL LIMIT 1");
   const open = db.query<Operation, []>("SELECT * FROM runs WHERE outcome IS NULL");
-  const insert = db.query("INSERT INTO runs (operationId, slug, endpoint, directory, digest, restricted) VALUES (?, ?, ?, ?, ?, ?)");
+  const insert = db.query("INSERT INTO runs (operationId, slug, endpoint, directory, digest, restricted, driver) VALUES (?, ?, ?, ?, ?, ?, ?)");
   const checkpoint = db.query("UPDATE runs SET seq = ?, outcome = ?, dispatched = coalesce(?, dispatched) WHERE operationId = ?");
   const dispatch = db.query("UPDATE runs SET dispatched = 1 WHERE operationId = ? AND stopping = 0 AND outcome IS NULL");
   const stopRequest = db.query("UPDATE runs SET stopping = 1 WHERE operationId = ? AND outcome IS NULL");
@@ -89,15 +92,18 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     mutations = pending.catch(error => log("configuration_failed", error));
     return pending;
   }
-  async function sync(changed?: string) {
+  async function sync(changed?: Host) {
     const providers = await Promise.all(hosts.list().map(async host => {
       const health = host.enabled && !host.removed ? await client(host).then(({ remote }) => remote.health()).catch(() => null) : null;
-      return declaration(host, acceptsImages(health));
+      const registrations = [declaration(host, "pi", acceptsImages(health))];
+      if (health?.drivers?.some(driver => driver.driver === "codex")) hosts.rememberCodex(host.slug);
+      if (hosts.hasCodex(host.slug)) registrations.push(declaration(host, "codex", false));
+      return registrations;
     }));
-    const failures = await syncProviders(providers, args => call("agent.register", args));
+    const failures = await syncProviders(providers.flat(), args => call("agent.register", args));
     registrationDirty = failures.some(({ error }) => !(error && typeof error === "object" && "code" in error && error.code === "conflict"));
     for (const { error } of failures) log("host_registration_failed", error, "Local Chrona could not register the provider");
-    if (changed && failures.some(({ id }) => id === changed)) throw new ProviderError("conflict", "Host was saved locally but its provider registration failed");
+    if (changed && failures.some(({ id }) => id === providerId(changed) || id === providerId(changed, "codex"))) throw new ProviderError("conflict", "Host was saved locally but its provider registration failed");
   }
   async function credentials() {
     try { return z.strictObject({ value: z.record(z.string(), z.string()) }).parse(await call("secrets.get", { name: secretName })).value; }
@@ -106,23 +112,23 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       throw error;
     }
   }
-  async function client(host: Pick<Host, "slug" | "endpoint">) {
+  async function client(host: Pick<Host, "slug" | "endpoint"> & { driver?: RemoteDriver }, driver = host.driver ?? "pi") {
     const values = await credentials();
     const token = Object.hasOwn(values, host.slug) ? values[host.slug] : undefined;
     if (!token) throw new ProviderError("invalid", "Remote credential is missing");
-    return { token, remote: createRemoteClient(host.endpoint, token, transport) };
+    return { token, remote: createRemoteClient(host.endpoint, token, transport, driver) };
   }
-  function findHost(id: string) { return hosts.list().find(host => providerId(host) === id); }
-  async function health(host?: Host, checkDisabled = false) {
-    if (!host || host.removed || !host.enabled && !checkDisabled) return unavailable("Remote host is disabled or removed");
+  function findHost(id: string) { return hosts.list().find(host => providerId(host, driverFor(id)) === id); }
+  async function health(host?: Host, checkDisabled = false, driver: RemoteDriver = "pi") {
+    if (!host || host.removed || !host.enabled && !checkDisabled) return unavailable("Remote host is disabled or removed", driver);
     try {
-      const { remote, token } = await client(host);
+      const { remote, token } = await client(host, driver);
       const { hostname: _host, platform: _os, workspaceRoot: _root, drivers, beforeAgentStart: _hook, ...result } = await remote.health();
-      if (drivers && !drivers.some(driver => driver.driver === "pi" && driver.available)) {
-        return unavailable(result.error ?? "Pi is unavailable on the remote host");
+      if (drivers && !drivers.some(entry => entry.driver === driver && entry.available)) {
+        return unavailable(result.error ?? `${driverLabels[driver]} is unavailable on the remote host`, driver);
       }
       return redactTranscript(result, [token]);
-    } catch (error) { return unavailable(explain(error)); }
+    } catch (error) { return unavailable(explain(error), driver); }
   }
   async function view(host: Host, values?: Record<string, string>) {
     const { removed: _removed, ...fields } = host;
@@ -356,30 +362,34 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     const restricted = Object.hasOwn(providerOptions ?? {}, "chronaRestrictedDelegation") ||
       Object.hasOwn(providerOptions ?? {}, "chronaRestrictedParentRunId") || Object.hasOwn(providerOptions ?? {}, "chronaRestrictedRoot");
     const parentId = operationIdSchema.safeParse(chronaRestrictedParentRunId);
-    const boundary = restricted ? "\n\nExecution environment: Only the supplied Chrona tools are available. Do not pass remote paths as local Chrona paths."
+    const driver = driverFor(input.providerId);
+    const boundary = driver === "codex" ? "\n\nExecution environment: Codex is running on the remote host in a read-only sandbox. Chrona tools are unavailable in this session."
+      : restricted ? "\n\nExecution environment: Only the supplied Chrona tools are available. Do not pass remote paths as local Chrona paths."
       : "\n\nExecution environment: Native bash/read/write/edit operate on the remote Pi host. All m_* tools run on the local Chrona host. The two filesystems are separate. Do not pass remote paths as local Chrona paths.";
     const author = !restricted && tools.some(tool => tool.name.startsWith("m_author_")) ? "\nFor Chrona module authoring, omit to in m_author_template to receive starter files inline. When the selected files are available in a local workspace, call m_author_submit with top-level item and material, using the absolute local path as material.from. For material already imported into Author, m_author_validate takes top-level path and runTests. Native tools on this remote host cannot write the local build directory." : "";
     const request = { operationId, cwd: remoteCwd, contextKey: digestOf(sessionDir), sessionId, deadline, prompt,
       systemPrompt: `${systemPrompt}${boundary}${author}`, model: model ?? modelOverride, providerOptions: providerOptions ? options : undefined,
-      ...(input.images?.length ? { images: input.images } : {}), tools: tools.map(({ reference: _reference, ...tool }) => tool) };
+      ...(input.images?.length ? { images: input.images } : {}), tools: driver === "codex" ? [] : tools.map(({ reference: _reference, ...tool }) => tool) };
     return change(async () => {
       const host = findHost(input.providerId);
       const prior = find.get(operationId);
       if (prior && prior.digest !== digest) throw new ProviderError("conflict", "Remote operation input changed");
       if (!prior) {
-        insert.run(operationId, host?.slug ?? "", host?.endpoint ?? "", sessionDir, digest, Number(restricted));
+        insert.run(operationId, host?.slug ?? "", host?.endpoint ?? "", sessionDir, digest, Number(restricted), driver);
         let error: string | undefined;
-        if (!host?.enabled || host.removed || revision(host) !== input.configurationRevision) {
+        if (!host?.enabled || host.removed || revision(host) !== input.configurationRevision || driver === "codex" && !hosts.hasCodex(host.slug)) {
           error = "Remote host configuration changed or the input is unsupported";
         } else if (modelOverride !== undefined && (typeof modelOverride !== "string" || model && modelOverride !== model)) {
           error = "Remote model conflicts with the admitted model or is invalid";
+        } else if (driver === "codex" && (restricted || input.images?.length)) {
+          error = "Codex supports text input and does not support restricted delegation";
         } else if (restricted) {
           const run = restrictedRun.safeParse({ ...request, beforeAgentStart: true });
           const parent = parentId.success ? find.get(parentId.data) : null;
           const project = z.string().min(1).max(8192).safeParse(chronaRestrictedRoot);
           const restriction = chronaRestrictedRoot !== undefined
             ? (project.success && run.success && run.data.cwd ? { projectRoot: project.data } : undefined)
-            : (parentId.success && parent?.dispatched && !parent.stopping && !parent.outcome && parent.slug === host.slug && parent.endpoint === host.endpoint
+            : (parentId.success && parent?.dispatched && !parent.stopping && !parent.outcome && parent.driver === driver && parent.slug === host.slug && parent.endpoint === host.endpoint
               ? { parentOperationId: parentId.data } : undefined);
           if (chronaRestrictedDelegation !== true || !parentId.success || !run.success || input.resources !== "minimal" || !restriction) {
             error = "Restricted conversation requires an authorized project or a live parent on the same remote host";
@@ -388,7 +398,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
           }
         } else {
           const run = remoteRun.safeParse(request);
-          if (run.success) live.set(operationId, { callbacks, tools, run: run.data });
+          if (run.success) live.set(operationId, { callbacks, tools: driver === "codex" ? [] : tools, run: run.data });
           else error = "Run exceeds the remote provider protocol limits";
         }
         if (error) checkpoint.run(0, JSON.stringify({ outcome: "unavailable", sessionId: null, error }), null, operationId);
@@ -398,15 +408,17 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     });
   }
   async function inspect(input: z.infer<typeof inspectInput>) {
+    const driver = driverFor(input.providerId);
     const host = findHost(input.providerId);
-    if (input.version !== 1 || input.operationId || !host?.enabled || host.removed || revision(host) !== input.configurationRevision) {
+    if (input.version !== 1 || input.operationId || !host?.enabled || host.removed || revision(host) !== input.configurationRevision ||
+        driver === "codex" && !hosts.hasCodex(host.slug)) {
       throw new ProviderError("conflict", "Remote provider configuration changed or is unavailable");
     }
     if (input.query === "environment") {
       z.strictObject({}).parse(input.args);
       const { remote, token } = await client(host);
       const { hostname: _hostname, ...environment } = await remote.environment();
-      const data = { locality: "remote", hostId: host.slug, hostName: host.name, driver: "pi", driverLabel: "Pi", ...environment };
+      const data = { locality: "remote", hostId: host.slug, hostName: host.name, driver, driverLabel: driverLabels[driver], ...environment };
       return { query: input.query, version: 1, data: redactTranscript(data, [token]) };
     }
     if (input.query === "directories") {
@@ -427,9 +439,9 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     if (input.query !== "models") throw new ProviderError("invalid", "Unsupported remote provider inspection");
     const { cursor } = z.strictObject({ cursor: z.string().min(1).max(600).optional() }).parse(input.args);
     const data = await modelCache.read(
-      revision(host), cursor,
+      driver === "pi" ? revision(host) : `${driver}:${revision(host)}`, cursor,
       async rawCursor => {
-        const { remote, token } = await client(host);
+        const { remote, token } = await client(host, driver);
         return redactTranscript(await remote.models(rawCursor), [token]);
       },
       error => log("models_unavailable", error),
@@ -488,7 +500,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     return change(async () => {
       const host = remove ? hosts.remove(endpoints["remove-host"].input.parse(raw).slug) : hosts.put(endpoints["save-host"].input.parse(raw));
       registrationDirty = true;
-      await sync(remove ? undefined : providerId(host));
+      await sync(remove ? undefined : host);
       return view(host);
     });
   }
@@ -528,7 +540,10 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       }
       if (name === "save-host" || name === "remove-host") return saveHost(raw, name === "remove-host");
       if (name === "test-host") return health(hosts.get(endpoints["test-host"].input.parse(raw).slug), true);
-      if (name === "health") return health(findHost(endpoints.health.input.parse(raw).providerId));
+      if (name === "health") {
+        const { providerId } = endpoints.health.input.parse(raw);
+        return health(findHost(providerId), false, driverFor(providerId));
+      }
       if (name === "inspect") return inspect(inspectInput.parse(raw));
       if (name === "start") return start(startInput.parse(raw));
       if (name === "transcript") return transcript(transcriptInput.parse(raw));
@@ -543,7 +558,17 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
         return { released: true };
       }
       if (name === "abort") {
-        if (row.outcome) return { requested: true };
+        if (row.outcome) {
+          const outcome = remoteOutcome.parse(JSON.parse(row.outcome));
+          if (outcome.stopEvidence === "provider_idle") {
+            const { remote } = await client(row);
+            await remote.abort(row.operationId, Boolean(row.restricted));
+            const confirmed = (await remote.status(row.operationId)).outcome;
+            if (!confirmed || confirmed.stopEvidence === "provider_idle") throw new ProviderError("unknown", "Idle Pi process stop is unconfirmed");
+            checkpoint.run(row.seq, JSON.stringify(confirmed), row.dispatched, row.operationId);
+          }
+          return { requested: true };
+        }
         stopRequest.run(row.operationId);
         wakeFollow(row.operationId);
         if (!row.dispatched) {

@@ -2,6 +2,7 @@ import { parseArgs } from "node:util";
 import { mkdir, realpath, writeFile, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { createHash } from "node:crypto";
+import { createCodexDriver } from "../chrona-provider-kit/src/drivers/codex";
 import { createPiDriver } from "../chrona-provider-kit/src/drivers/pi";
 import { createDirectoryBrowser } from "../chrona-provider-kit/src/transport/directories";
 import { createRemoteDaemon } from "../chrona-provider-kit/src/transport/remote-daemon";
@@ -47,7 +48,7 @@ export async function main(args = process.argv.slice(2)) {
     listen: { type: "string", default: "127.0.0.1:7821" }, workspace: { type: "string" },
     "restrict-workspace": { type: "boolean" }, "allow-root": { type: "string", multiple: true },
     "pi-profile": { type: "string" }, "tls-cert": { type: "string" }, "tls-key": { type: "string" },
-    pi: { type: "string" }, "pi-version": { type: "string", default: "1.5.2" }, guardian: { type: "string" },
+    pi: { type: "string" }, codex: { type: "string" }, "pi-version": { type: "string", default: "1.5.2" }, guardian: { type: "string" },
   } });
   const token = process.env.CHRONA_REMOTE_TOKEN;
   if (!token || /\s/.test(token) || !values.workspace) throw new Error("Set CHRONA_REMOTE_TOKEN and --workspace");
@@ -67,7 +68,14 @@ export async function main(args = process.argv.slice(2)) {
   const driver = createPiDriver({ workspace, receipts, options: { command, agentDir, expectedVersion: values["pi-version"], chronaExtension, processHelper, workspaceRoot: workspace } });
   const roots = values["allow-root"] ?? [];
   const directories = await createDirectoryBrowser(workspace, (values["restrict-workspace"] || roots.length) ? [workspace, ...roots.map(path => resolve(path))] : []);
-  const daemon = createRemoteDaemon({ driver, token, directories, journal: join(state, "operations.sqlite") });
+  let codex: { driver: ReturnType<typeof createCodexDriver>; journal: string } | undefined;
+  if (values.codex) {
+    const codexReceipts = join(state, "codex-receipts");
+    await mkdir(codexReceipts, { recursive: true, mode: 0o700 });
+    codex = { driver: createCodexDriver({ command: await realpath(values.codex), workspace, receipts: codexReceipts, helperPath: processHelper }),
+      journal: join(state, "codex-operations.sqlite") };
+  }
+  const daemon = createRemoteDaemon({ driver, codex, token, directories, journal: join(state, "operations.sqlite") });
   const listenHost = endpoint[1].replace(/^\[|\]$/g, "");
   const cert = values["tls-cert"], key = values["tls-key"];
   if (Boolean(cert) !== Boolean(key)) throw new Error("Set both --tls-cert and --tls-key to enable TLS");
