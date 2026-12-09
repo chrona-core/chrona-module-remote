@@ -288,7 +288,7 @@ test("[REMOTE-005] [REMOTE-010] [REMOTE-015] admitted remote inputs and terminal
   expect(await handle("start", { ...start, ...rejected, images })).toEqual(rejected);
   const rejectedDeadline = Date.now() + 2000;
   while (!(await handle("status", rejected)).outcome && Date.now() < rejectedDeadline) await Bun.sleep(20);
-  expect(await handle("status", rejected)).toMatchObject({ outcome: { outcome: "unavailable", error: "The remote Pi daemon does not support image input" } });
+  expect(await handle("status", rejected)).toMatchObject({ outcome: { outcome: "unavailable", error: "The remote driver does not support image input" } });
   expect(dispatched).toEqual([]);
   imageSupport = true;
   await handle("save-host", { ...host, endpoint: fixture.endpoint });

@@ -27,7 +27,7 @@ Build on macOS with `cc` or set `CHRONA_PROCESS_HELPER` to the absolute path of 
 
 On macOS, Pi and Codex wait for confirmed process-group shutdown to settle an active turn. A process that leaves the group is outside this proof. Pi resumes later turns from the saved session. If the daemon restarts before it records the turn outcome, that operation remains unconfirmed under its original ID.
 
-Add `--codex /absolute/path/to/codex` to the remote daemon's existing arguments. Codex uses the daemon user’s Codex configuration and authentication. After updating the Remote module and daemon, save the host in Remote settings to register `remote-<slug>-codex` alongside Pi. Codex supports streamed text conversations, model selection, turn steering and interruption, and resuming a conversation. Its native tools use a read-only sandbox with automatic rejection of approval requests. Chrona tools, restricted delegation and image input are outside this version’s capabilities.
+Add `--codex /absolute/path/to/codex` to the remote daemon's existing arguments. Codex uses the daemon user’s Codex configuration and authentication. After updating the Remote module and daemon, save the host in Remote settings to register `remote-<slug>-codex` alongside Pi. Codex supports streamed replies to text and image prompts, model selection, turn steering and interruption, and resuming a conversation. Its native tools use a read-only sandbox with automatic rejection of approval requests. Image input requires a daemon that advertises Codex image support. Chrona tools and restricted delegation are unavailable for Codex.
 
 `bun run test` runs the Bun suite, including the offline Chat/Remote integration. Build Remote first and keep `chrona-module-chat` alongside this repository.
 

@@ -18,7 +18,7 @@ type Start = z.infer<typeof startInput>;
 type Operation = { operationId: string; slug: string; endpoint: string; driver: RemoteDriver; directory: string; digest: string; seq: number; dispatched: number; restricted: number; stopping: number; outcome: string | null };
 type PendingTool = { operationId: string; callId: string; event: string; result: string | null };
 type ToolProgress = Extract<RemoteEvent, { kind: "live_tool" }>;
-type Live = { callbacks: string; tools: NonNullable<Start["tools"]>; partial?: string; progress?: Map<string, ToolProgress> } & (
+type Live = { callbacks: string; tools: NonNullable<Start["tools"]>; partial?: string; thinking?: true; progress?: Map<string, ToolProgress> } & (
   { run: RemoteRun; restriction?: undefined } |
   { run: z.infer<typeof restrictedRun>; restriction: { parentOperationId: string } | { projectRoot: string }; configurationRevision: string }
 );
@@ -34,7 +34,8 @@ const wait = (delay: number, signal: AbortSignal) => new Promise<void>(resolve =
   if (signal.aborted) wake();
 });
 
-const acceptsImages = (health?: RemoteHealth | null) => health?.drivers?.some(driver => driver.driver === "pi" && driver.available && driver.capabilities.images) === true;
+const acceptsImages = (health: RemoteHealth | null, id: RemoteDriver) =>
+  health?.drivers?.some(driver => driver.driver === id && driver.available && driver.capabilities.images) === true;
 
 function declaration(host: Host, driver: RemoteDriver, images: boolean): AgentProviderRegistration {
   const label = driverLabels[driver];
@@ -95,9 +96,9 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   async function sync(changed?: Host) {
     const providers = await Promise.all(hosts.list().map(async host => {
       const health = host.enabled && !host.removed ? await client(host).then(({ remote }) => remote.health()).catch(() => null) : null;
-      const registrations = [declaration(host, "pi", acceptsImages(health))];
+      const registrations = [declaration(host, "pi", acceptsImages(health, "pi"))];
       if (health?.drivers?.some(driver => driver.driver === "codex")) hosts.rememberCodex(host.slug);
-      if (hosts.hasCodex(host.slug)) registrations.push(declaration(host, "codex", false));
+      if (hosts.hasCodex(host.slug)) registrations.push(declaration(host, "codex", acceptsImages(health, "codex")));
       return registrations;
     }));
     const failures = await syncProviders(providers.flat(), args => call("agent.register", args));
@@ -256,10 +257,10 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
                 await remote.startRestricted(binding.run, { ...capability, ...binding.restriction });
               } else {
                 const health = await remote.health().catch(error => { log("hook_capability_unavailable", error); return null; });
-                if (binding.run.images?.length && !acceptsImages(health)) {
-                  throw new ProviderError("invalid", "The remote Pi daemon does not support image input");
+                if (binding.run.images?.length && !acceptsImages(health, row.driver)) {
+                  throw new ProviderError("invalid", "The remote driver does not support image input");
                 }
-                await remote.start({ ...binding.run, ...(health?.beforeAgentStart ? { beforeAgentStart: true } : {}) });
+                await remote.start({ ...binding.run, ...(row.driver === "pi" && health?.beforeAgentStart ? { beforeAgentStart: true } : {}) });
               }
             }
             catch (error) {
@@ -304,7 +305,10 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
               finally { store.close(); }
               checkpoint.run(seq, null, null, id);
             } else if (event.kind === "live_partial") {
-              if (binding) binding.partial = redact(event.text, [token], 24_000);
+              if (binding) {
+                binding.partial = redact(event.text, [token], 24_000);
+                binding.thinking = event.thinking;
+              }
               checkpoint.run(seq, null, null, id);
             } else if (event.kind === "live_tool") {
               if (binding) {
@@ -381,8 +385,8 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
           error = "Remote host configuration changed or the input is unsupported";
         } else if (modelOverride !== undefined && (typeof modelOverride !== "string" || model && modelOverride !== model)) {
           error = "Remote model conflicts with the admitted model or is invalid";
-        } else if (driver === "codex" && (restricted || input.images?.length)) {
-          error = "Codex supports text input and does not support restricted delegation";
+        } else if (driver === "codex" && restricted) {
+          error = "Codex does not support restricted delegation";
         } else if (restricted) {
           const run = restrictedRun.safeParse({ ...request, beforeAgentStart: true });
           const parent = parentId.success ? find.get(parentId.data) : null;
@@ -472,7 +476,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
         if (subagents?.length) return attachPiSubagents(item, subagents);
         return [progress?.output ? { ...item, output: progress.output } : item];
       }).slice(-limit);
-      if (partial && input.runId) items.push({ id: input.runId, at: new Date().toISOString(), kind: "text", text: partial, partial: true });
+      if (partial && input.runId) items.push({ id: input.runId, at: new Date().toISOString(), kind: "text", text: partial, partial: true, ...(binding?.thinking ? { thinking: true } : {}) });
       return items;
     } finally { store.close(); }
   }

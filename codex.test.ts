@@ -37,6 +37,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     reply(id, { thread: { id: threadId } });
   } else if (method === 'turn/start') {
     if (params.threadId !== threadId || params.effort !== 'high' || params.input[0].type !== 'text') process.exit(12);
+    if (params.input[1]?.type !== 'image' || params.input[1].url !== 'data:image/png;base64,Zml4dHVyZQ==') process.exit(16);
     notify('turn/started', { turn: { id: turnId, status: 'inProgress' } });
     notify('item/agentMessage/delta', { turnId, itemId, delta: resumed ? 'Resumed ' : 'Started ' });
     reply(id, { turn: { id: turnId, status: 'inProgress' } });
@@ -105,7 +106,7 @@ test.skipIf(process.platform === "win32")("[REMOTE-016] registers both drivers a
   const providerId = "remote-fixture-codex", piId = "remote-fixture-pi";
   expect(registrations.get(piId)?.capabilities).toMatchObject({ images: true, restrictedDelegation: true });
   const registration = registrations.get(providerId)!;
-  expect(registration).toMatchObject({ name: "Fixture · Codex", capabilities: { resume: true, liveTranscript: true, images: false } });
+  expect(registration).toMatchObject({ name: "Fixture · Codex", capabilities: { resume: true, liveTranscript: true, images: true } });
   expect(registration.capabilities.restrictedDelegation).toBeUndefined();
   const configurationRevision = registration.configuration!.revision!;
   expect(await app.handle("health", { providerId })).toMatchObject({ name: "Codex", available: true });
@@ -124,7 +125,7 @@ test.skipIf(process.platform === "win32")("[REMOTE-016] registers both drivers a
     const operationId = randomUUID();
     await app.handle("start", { operationId, runId: operationId, providerId, configurationRevision, callbacks: randomUUID(),
       cwd: data, sessionDir: directory, sessionId, lane: "foreground", prompt: "test", systemPrompt: "test instructions", resources: "configured",
-      deadline: null, providerOptions: { model: "codex-first", thinking: "high", remoteCwd: data } });
+      deadline: null, images: [{ mime: "image/png", base64: "Zml4dHVyZQ==" }], providerOptions: { model: "codex-first", thinking: "high", remoteCwd: data } });
     return operationId;
   };
   const transcript = (runId: string) => app.handle("transcript", { providerId, runId, sessionDir, limit: 10 }) as Promise<unknown[]>;

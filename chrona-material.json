@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "source": [
+    "index.ts",
+    "module.json",
+    "test-entry.ts"
+  ],
+  "artifacts": [
+    {
+      "path": "daemon.js",
+      "sha256": "29e5cf81fcc45601b64dd00af0923837e9d89c11ff56d82c80c9914855bcf752"
+    },
+    {
+      "path": "material-test.js",
+      "sha256": "f24b967d7bb03a0b34c779b52f8568760933be78c9b28037d48205aa16238e47"
+    },
+    {
+      "path": "runtime.js",
+      "sha256": "0ba59acf4fa3bc681f9796b056a94af00e46a04c3489e3e6116c058ec97dd0eb"
+    }
+  ],
+  "build": {
+    "commands": [],
+    "toolchain": "Bun 1.4.4",
+    "target": "bun"
+  }
+}
