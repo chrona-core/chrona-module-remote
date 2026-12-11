@@ -3,12 +3,12 @@ import { randomUUID } from "node:crypto";
 import { access, mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agentProviderRegisterInput, type AgentProviderRegistration } from "@chrona/contracts/steward";
+import { agentProviderRegisterInput, runtimeEventSchema, type AgentProviderRegistration, type RuntimeEvent } from "@chrona/contracts/steward";
 import { buildProcessHelper } from "../Chrona/packages/process/scripts/build-helper";
-import { createCodexDriver } from "../chrona-provider-kit/src/drivers/codex";
-import { createDirectoryBrowser } from "../chrona-provider-kit/src/transport/directories";
-import { createRemoteDaemon } from "../chrona-provider-kit/src/transport/remote-daemon";
-import type { AgentDriver } from "../chrona-provider-kit/src/driver";
+import { createCodexDriver } from "@chrona/provider-kit/drivers/codex";
+import { createDirectoryBrowser } from "@chrona/provider-kit/transport/directories";
+import { createRemoteDaemon } from "@chrona/provider-kit/transport/remote-daemon";
+import type { AgentDriver } from "@chrona/provider-kit/driver";
 import { createRemoteApplication } from "./application";
 import { endpoints } from "./schema";
 
@@ -26,12 +26,16 @@ const reply = (id, result) => send({ id, result });
 for await (const line of createInterface({ input: process.stdin })) {
   const { method, params, id } = JSON.parse(line);
   if (method === 'initialize') reply(id, {});
+  else if (method === 'hooks/list') reply(id, { data: [{ hooks: [{ pluginId: 'chrona-turn@chrona-local', eventName: 'userPromptSubmit', enabled: true,
+    trustStatus: 'trusted', command: 'node "fixture/chrona-turn/1.0.0/bridge.mjs" codex' }] }] });
+  else if (method === 'mcpServerStatus/list') reply(id, { data: [{ pluginId: 'chrona-turn@chrona-local', name: 'chrona', tools: {} }] });
+  else if (method === 'config/mcpServer/reload') reply(id, {});
   else if (method === 'model/list') reply(id, { nextCursor: params.cursor ? null : 'second', data: [{
     model: params.cursor ? 'codex-second' : 'codex-first', hidden: false, isDefault: !params.cursor, displayName: 'Codex fixture',
     defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }],
   }] });
   else if (method === 'thread/start' || method === 'thread/resume') {
-    if (params.approvalPolicy !== 'never' || params.sandbox !== 'read-only' || params.model !== 'codex-first') process.exit(10);
+    if (params.approvalPolicy !== 'never' || params.sandbox !== 'workspace-write' || params.model !== 'codex-first') process.exit(10);
     resumed = method === 'thread/resume';
     if (resumed && (params.threadId !== threadId || !params.excludeTurns)) process.exit(11);
     reply(id, { thread: { id: threadId } });
@@ -89,7 +93,7 @@ test.skipIf(process.platform === "win32")("[REMOTE-016] registers both drivers a
   cleanup.defer(() => daemon.close());
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: daemon.fetch });
   cleanup.defer(() => { server.stop(true); });
-  const registrations = new Map<string, AgentProviderRegistration>();
+  const registrations = new Map<string, AgentProviderRegistration>(), events: RuntimeEvent[] = [];
   const createApp = () => createRemoteApplication(join(data, "app"), async (target, args) => {
     if (target === "agent.register") {
       const registration = agentProviderRegisterInput.parse(args);
@@ -97,7 +101,7 @@ test.skipIf(process.platform === "win32")("[REMOTE-016] registers both drivers a
       return {};
     }
     if (target === "secrets.get") return { value: { fixture: token } };
-    if (target === "runtime-callback.event") return {};
+    if (target === "runtime-callback.event") { events.push(runtimeEventSchema.parse(args.event)); return {}; }
     throw new Error(`Unexpected callback: ${target}`);
   });
   let app = createApp();
@@ -135,6 +139,9 @@ test.skipIf(process.platform === "win32")("[REMOTE-016] registers both drivers a
   });
   const first = await start(null);
   expect(await until(async () => (await transcript(first))[0])).toMatchObject({ text: "Started ", partial: true });
+  expect(await until(async () => events.find(event => event.kind === "output"))).toEqual({
+    kind: "output", value: { sequence: 1, from: 0, text: "Started " },
+  });
   expect(await app.handle("inject", { operationId: first, message: "steered" })).toEqual({ accepted: true });
   expect(await outcome(first)).toEqual({ outcome: "finished", sessionId: threadId, error: null });
   expect(await transcript(first)).toMatchObject([{ kind: "text", text: "Started steered" }]);
@@ -145,7 +152,7 @@ test.skipIf(process.platform === "win32")("[REMOTE-016] registers both drivers a
   app = createApp();
   app.resume();
   expect(await app.handle("abort", { operationId: second })).toEqual({ requested: true });
-  expect(await outcome(second)).toMatchObject({ outcome: "failed", sessionId: threadId, error: "Codex turn interrupted" });
+  expect(await outcome(second)).toMatchObject({ outcome: "failed", sessionId: threadId, error: "Codex turn interrupted", stopEvidence: "turn_cancelled" });
   expect(await app.handle("release", { operationId: second })).toEqual({ released: true });
 
   const other = join(data, "other-transcript");

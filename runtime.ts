@@ -1,5 +1,5 @@
 import { chrona, ModelError, on, onDisconnect, type CallTarget } from "chrona";
-import { mountProviderRuntime } from "../chrona-provider-kit/src";
+import { mountProviderRuntime } from "@chrona/provider-kit";
 import { createRemoteApplication } from "./application";
 import { endpoints } from "./schema";
 

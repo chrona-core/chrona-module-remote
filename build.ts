@@ -1,15 +1,16 @@
 import { spawnSync } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
-import { buildProcessHelper } from "../Chrona/packages/process/scripts/build-helper";
-import { requireSupervisedStop, spawnSupervised } from "../Chrona/packages/process/src";
-import { providerManifest } from "../chrona-provider-kit/src/shell/manifest";
-import { stageModuleMaterial } from "../chrona-module-pi/dependencies";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildProcessHelper } from "@chrona/process/build-helper";
+import { requireSupervisedStop, spawnSupervised } from "@chrona/process";
+import { providerManifest } from "@chrona/provider-kit/shell/manifest";
+import { stageModuleMaterial } from "@chrona/provider-kit/shell/module-material";
 import { endpoints, transcriptManifestOutput } from "./schema";
 
-const processDir = resolve(import.meta.dir, "../Chrona/packages/process");
-const posixSourcePath = join(processDir, "native/guardian.c");
+const posixSourcePath = fileURLToPath(import.meta.resolve("@chrona/process/native/posix"));
+const processDir = dirname(dirname(posixSourcePath));
 const linuxMachines: Record<string, number> = { x64: 62, arm64: 183 }; // ELF e_machine
 
 async function readGuardian(path: string, target: string) {
@@ -79,7 +80,7 @@ export async function buildDaemon(outdir: string) {
     const guardian = await findOrBuildGuardian(work);
     const posixSource = await readFile(posixSourcePath, "utf8");
     const extension = await Bun.build({
-      entrypoints: [join(import.meta.dir, "../chrona-provider-kit/src/drivers/pi/resources/chrona-tools.ts")], target: "node",
+      entrypoints: [fileURLToPath(import.meta.resolve("@chrona/provider-kit/drivers/pi/resources/chrona-tools"))], target: "node",
     });
     if (!extension.success) throw new AggregateError(extension.logs, "Pi tool extension build failed");
     const result = await Bun.build({ entrypoints: [join(import.meta.dir, "daemon-cli.ts")], target: "bun", outdir, naming: "daemon.js", minify: true,
@@ -96,21 +97,31 @@ export async function buildDaemon(outdir: string) {
   }
 }
 
-export async function buildModule(outdir: string) {
+export async function buildModule(output: string) {
+  const outdir = resolve(output);
   await buildDaemon(outdir);
   const manifest = providerManifest({ name: "remote", description: "Remote Pi and Codex providers for Chrona Chat", entry: "index.ts", tests: ["test-entry.ts"],
     keepAlive: true, activated: true, uses: ["agent.register", "runtime-callback.event", "runtime-callback.before-agent-start", "tool-delegation.invoke", "secrets.get"],
     effects: ["network"], data: { schema: 1 }, secrets: ["remote_provider_tokens"] }, {
     ...endpoints, transcript: { ...endpoints.transcript, output: transcriptManifestOutput },
   });
-  await writeFile(join(outdir, "module.json"), JSON.stringify(manifest, null, 2) + "\n");
+  if (!process.env.CHRONA_BUILD_SOURCE_COMMIT) {
+    await writeFile(join(outdir, "module.json"), JSON.stringify(manifest, null, 2) + "\n");
+  }
   const runtime = await Bun.build({ entrypoints: [join(import.meta.dir, "runtime.ts"), join(import.meta.dir, "material-test.ts")],
     outdir, target: "bun", external: ["chrona"], minify: true });
   if (!runtime.success) throw new AggregateError(runtime.logs, "Remote module build failed");
-  await writeFile(join(outdir, "index.ts"), 'import "./runtime.js";\n');
-  await writeFile(join(outdir, "test-entry.ts"), 'import "./material-test.js";\n');
-  await stageModuleMaterial(outdir, { artifacts: ["runtime.js", "material-test.js", "daemon.js"],
-    build: { commands: ["bun run build"], toolchain: `Bun ${Bun.version}`, target: "bun" } });
+  const licenses = await Promise.all(["@chrona/contracts/LICENSE", "@chrona/provider-kit/LICENSE"].map(path =>
+    readFile(fileURLToPath(import.meta.resolve(path)), "utf8")));
+  await writeFile(join(outdir, "THIRD-PARTY-NOTICES.txt"), licenses.join("\n"));
+  await stageModuleMaterial(outdir, { sourceDirectory: import.meta.dir,
+    source: ["LICENSE", "README.md", "application.ts", "build.ts", "bun.lock", "daemon-cli.ts", "docs/behavior-spec.md",
+      "hosts-config.ts", "index.ts", "material-test.ts", "meta.json", "module.json", "package.json", "runtime.ts",
+      "schema.ts", "test-entry.ts", "tsconfig.json"],
+    artifacts: ["runtime.js", "material-test.js", "daemon.js", "THIRD-PARTY-NOTICES.txt"],
+    build: { commands: ["bun run build --release"], toolchain: `Bun ${Bun.version}`, target: "bun" } });
 }
 
-if (import.meta.main) await buildModule(resolve(process.argv[2] ?? join(import.meta.dir, "dist", "module")));
+if (import.meta.main) {
+  await buildModule(process.argv[2] === "--release" ? import.meta.dir : process.argv[2] ?? join(import.meta.dir, "dist/module"));
+}

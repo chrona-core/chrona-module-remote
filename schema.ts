@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { agentInspectOutput, providerInspectInput, runtimeHealthSchema, runtimeStartSchema, runtimeTranscriptManifestSchema, runtimeTranscriptSchema } from "@chrona/contracts/steward";
-import { operationId, remoteStatus } from "../chrona-provider-kit/src/transport/remote-protocol";
+import { operationId, remoteStatus } from "@chrona/provider-kit/transport/remote-protocol";
 import { hostInput, hostView, slug } from "./hosts-config";
 
 export const routed = z.strictObject({ providerId: z.string().min(1).max(64) });

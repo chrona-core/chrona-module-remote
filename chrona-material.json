@@ -1,26 +1,46 @@
 {
   "schema": 1,
   "source": [
+    "LICENSE",
+    "README.md",
+    "application.ts",
+    "build.ts",
+    "bun.lock",
+    "daemon-cli.ts",
+    "docs/behavior-spec.md",
+    "hosts-config.ts",
     "index.ts",
+    "material-test.ts",
+    "meta.json",
     "module.json",
-    "test-entry.ts"
+    "package.json",
+    "runtime.ts",
+    "schema.ts",
+    "test-entry.ts",
+    "tsconfig.json"
   ],
   "artifacts": [
     {
       "path": "daemon.js",
-      "sha256": "29e5cf81fcc45601b64dd00af0923837e9d89c11ff56d82c80c9914855bcf752"
+      "sha256": "53efe84d5f1846cb39a4e42dd5b6ebfb9a90ff97664f56358205630a2e49cab4"
     },
     {
       "path": "material-test.js",
-      "sha256": "f24b967d7bb03a0b34c779b52f8568760933be78c9b28037d48205aa16238e47"
+      "sha256": "bca16a5ef33f309da057238e2e991fcf801c2902078fd46ffc19bf8dfd72855b"
     },
     {
       "path": "runtime.js",
-      "sha256": "0ba59acf4fa3bc681f9796b056a94af00e46a04c3489e3e6116c058ec97dd0eb"
+      "sha256": "b4397dbe916645102df665539456f81040c3aa8345a47a9d74d70abfeefbaf3e"
+    },
+    {
+      "path": "THIRD-PARTY-NOTICES.txt",
+      "sha256": "47232c1d90ae5e192320cc3ff7bd15769f19ea582bfbf0e900edc2ac66490b1c"
     }
   ],
   "build": {
-    "commands": [],
+    "commands": [
+      "bun run build --release"
+    ],
     "toolchain": "Bun 1.4.4",
     "target": "bun"
   }
