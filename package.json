@@ -5,9 +5,7 @@
   "type": "module",
   "dependencies": {
     "zod": "4.6.7",
-    "@chrona/contracts": "0.1.0",
-    "@chrona/provider-kit": "0.1.1",
-    "@chrona/process": "0.1.0"
+    "@chrona-org/provider-kit": "0.2.0"
   },
   "devDependencies": {
     "@playwright/test": "1.65.2",

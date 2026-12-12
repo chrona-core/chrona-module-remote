@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agentProviderRegisterInput, type AgentProviderRegistration } from "@chrona/contracts/steward";
+import { agentProviderRegisterInput, type AgentProviderRegistration } from "@chrona-org/provider-kit/contracts";
 import fc from "fast-check";
 import type { z } from "zod";
 import { createRemoteApplication } from "./application";

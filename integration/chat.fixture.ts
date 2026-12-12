@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { moduleManifestSchema } from "@chrona-org/provider-kit/contracts";
 import { createScriptSandbox } from "../../Chrona/packages/host/src/runtime/script-sandbox";
 import { createModulePackages } from "../../Chrona/packages/host/src/packages/module-packages";
 import { testDb } from "../../Chrona/packages/kernel/src/__testing__/test-db";
@@ -11,8 +11,8 @@ import { moduleSupervisor } from "../../Chrona/packages/kernel/src/modules/modul
 import { registerSystemModules } from "../../Chrona/packages/kernel/src/system/system-modules";
 import type { StewardPorts } from "../../Chrona/packages/kernel/src/ports";
 import "../../Chrona/packages/kernel/src/modules/module-effects";
-import { createRemoteDaemon, type AgentDriver, type RemoteOutcome } from "@chrona/provider-kit";
-import { createDirectoryBrowser } from "@chrona/provider-kit/transport/directories";
+import { createRemoteDaemon, type AgentDriver, type RemoteOutcome } from "@chrona-org/provider-kit";
+import { createDirectoryBrowser } from "@chrona-org/provider-kit/transport/directories";
 
 export const token = "offline-integration-token-53af";
 export async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean): Promise<T> {

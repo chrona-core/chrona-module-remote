@@ -1,15 +1,15 @@
 import { spawnSync } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildProcessHelper } from "@chrona/process/build-helper";
-import { requireSupervisedStop, spawnSupervised } from "@chrona/process";
-import { providerManifest } from "@chrona/provider-kit/shell/manifest";
-import { stageModuleMaterial } from "@chrona/provider-kit/shell/module-material";
+import { buildProcessHelper } from "@chrona-org/provider-kit/process/build-helper";
+import { requireSupervisedStop, spawnSupervised } from "@chrona-org/provider-kit/process";
+import { providerManifest } from "@chrona-org/provider-kit/shell/manifest";
+import { stageModuleMaterial } from "@chrona-org/provider-kit/shell/module-material";
 import { endpoints, transcriptManifestOutput } from "./schema";
 
-const posixSourcePath = fileURLToPath(import.meta.resolve("@chrona/process/native/posix"));
+const posixSourcePath = fileURLToPath(import.meta.resolve("@chrona-org/provider-kit/process/native/posix"));
 const processDir = dirname(dirname(posixSourcePath));
 const linuxMachines: Record<string, number> = { x64: 62, arm64: 183 }; // ELF e_machine
 
@@ -64,7 +64,10 @@ async function findOrBuildGuardian(work: string) {
   try {
     return await readGuardian(compileGuardian(join(work, `guardian${extension}`)), target);
   } catch (buildError) {
-    const prebuilt = join(processDir, "bin", target, `chrona-process-guardian${extension}`);
+    const sdk = process.env.CHRONA_SDK;
+    const binaries = sdk ? join(dirname(sdk), "process", "bin") : join(processDir, "bin");
+    const packaged = sdk && basename(sdk) === "module-sdk" ? join(dirname(sdk), "process") : binaries;
+    const prebuilt = join(packaged, target, `chrona-process-guardian${extension}`);
     try {
       return await readGuardian(prebuilt, target);
     } catch (prebuiltError) {
@@ -80,7 +83,7 @@ export async function buildDaemon(outdir: string) {
     const guardian = await findOrBuildGuardian(work);
     const posixSource = await readFile(posixSourcePath, "utf8");
     const extension = await Bun.build({
-      entrypoints: [fileURLToPath(import.meta.resolve("@chrona/provider-kit/drivers/pi/resources/chrona-tools"))], target: "node",
+      entrypoints: [fileURLToPath(import.meta.resolve("@chrona-org/provider-kit/drivers/pi/resources/chrona-tools"))], target: "node",
     });
     if (!extension.success) throw new AggregateError(extension.logs, "Pi tool extension build failed");
     const result = await Bun.build({ entrypoints: [join(import.meta.dir, "daemon-cli.ts")], target: "bun", outdir, naming: "daemon.js", minify: true,
@@ -111,7 +114,7 @@ export async function buildModule(output: string) {
   const runtime = await Bun.build({ entrypoints: [join(import.meta.dir, "runtime.ts"), join(import.meta.dir, "material-test.ts")],
     outdir, target: "bun", external: ["chrona"], minify: true });
   if (!runtime.success) throw new AggregateError(runtime.logs, "Remote module build failed");
-  const licenses = await Promise.all(["@chrona/contracts/LICENSE", "@chrona/provider-kit/LICENSE"].map(path =>
+  const licenses = await Promise.all(["@chrona-org/provider-kit/contracts/LICENSE", "@chrona-org/provider-kit/LICENSE"].map(path =>
     readFile(fileURLToPath(import.meta.resolve(path)), "utf8")));
   await writeFile(join(outdir, "THIRD-PARTY-NOTICES.txt"), licenses.join("\n"));
   await stageModuleMaterial(outdir, { sourceDirectory: import.meta.dir,

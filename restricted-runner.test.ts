@@ -2,12 +2,12 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agentProviderRegisterInput } from "@chrona/contracts/steward";
+import { agentProviderRegisterInput } from "@chrona-org/provider-kit/contracts";
 import { toolSchemas } from "../chrona-module-pi/schema";
 import { createPiApplication } from "../chrona-module-pi/application";
 import { buildPiApplication } from "../chrona-module-pi/build";
-import { createPiSessions } from "@chrona/provider-kit/drivers/pi/adapter/pi-provider";
-import { digestOf, remoteStatus } from "@chrona/provider-kit";
+import { createPiSessions } from "@chrona-org/provider-kit/drivers/pi/adapter/pi-provider";
+import { digestOf, remoteStatus } from "@chrona-org/provider-kit";
 import { createRemoteApplication } from "./application";
 import { buildDaemon } from "./build";
 

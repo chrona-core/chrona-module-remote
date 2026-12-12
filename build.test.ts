@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildProcessHelper } from "@chrona/process/build-helper";
+import { buildProcessHelper } from "@chrona-org/provider-kit/process/build-helper";
 
 const linux = process.platform === "linux";
 const buildScript = join(import.meta.dir, "build.ts");
@@ -19,6 +19,21 @@ test.skipIf(!linux)("[REMOTE-017] daemon build fails without a compiler or match
     expect(result.stderr.toString()).toContain(`No matching process guardian for linux-${process.arch}`);
     expect(result.stderr.toString()).toContain("CHRONA_PROCESS_HELPER");
     expect(await readdir(outdir)).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!linux)("[REMOTE-017] uses the packaged host guardian without a compiler", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chrona-remote-host-"));
+  try {
+    const bin = join(root, "process", `linux-${process.arch}`);
+    await mkdir(bin, { recursive: true });
+    const helper = buildProcessHelper(join(bin, "chrona-process-guardian"));
+    const out = join(root, "out");
+    const result = buildProbe(buildScript, out, { PATH: root, CHRONA_SDK: join(root, "module-sdk") });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    expect(await readFile(join(out, "daemon.js"), "utf8")).toContain((await readFile(helper)).toString("base64"));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

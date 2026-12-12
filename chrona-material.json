@@ -22,7 +22,7 @@
   "artifacts": [
     {
       "path": "daemon.js",
-      "sha256": "53efe84d5f1846cb39a4e42dd5b6ebfb9a90ff97664f56358205630a2e49cab4"
+      "sha256": "06bad58951336dfea3e073f1915abba4d0c8d194836067c1d6936662b9b0f1ea"
     },
     {
       "path": "material-test.js",

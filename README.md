@@ -2,7 +2,7 @@
 
 Registers Pi and optional Codex providers running on remote hosts with Chrona. The build produces the module and a standalone Bun daemon used on the remote host.
 
-Builds resolve the locked `@chrona` and `@chrona-org` packages through an npm-compatible registry. Type checking uses the Chrona SDK declarations under `.chrona/chrona/`, which Author provides in exported workspaces.
+Builds resolve the locked `@chrona-org` packages through an npm-compatible registry. Type checking uses the Chrona SDK declarations under `.chrona/chrona/`, which Author provides in exported workspaces.
 
 ```sh
 bun install --frozen-lockfile

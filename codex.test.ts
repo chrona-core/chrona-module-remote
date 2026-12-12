@@ -3,12 +3,12 @@ import { randomUUID } from "node:crypto";
 import { access, mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agentProviderRegisterInput, runtimeEventSchema, type AgentProviderRegistration, type RuntimeEvent } from "@chrona/contracts/steward";
+import { agentProviderRegisterInput, runtimeEventSchema, type AgentProviderRegistration, type RuntimeEvent } from "@chrona-org/provider-kit/contracts";
 import { buildProcessHelper } from "../Chrona/packages/process/scripts/build-helper";
-import { createCodexDriver } from "@chrona/provider-kit/drivers/codex";
-import { createDirectoryBrowser } from "@chrona/provider-kit/transport/directories";
-import { createRemoteDaemon } from "@chrona/provider-kit/transport/remote-daemon";
-import type { AgentDriver } from "@chrona/provider-kit/driver";
+import { createCodexDriver } from "@chrona-org/provider-kit/drivers/codex";
+import { createDirectoryBrowser } from "@chrona-org/provider-kit/transport/directories";
+import { createRemoteDaemon } from "@chrona-org/provider-kit/transport/remote-daemon";
+import type { AgentDriver } from "@chrona-org/provider-kit/driver";
 import { createRemoteApplication } from "./application";
 import { endpoints } from "./schema";
 

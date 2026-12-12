@@ -1,17 +1,17 @@
-import { createOutput } from "@chrona/provider-kit/shell/output";
+import { createOutput } from "@chrona-org/provider-kit/shell/output";
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { agentHookContribution, type AgentProviderRegistration, type providerModelsV1 } from "@chrona/contracts/steward";
+import { agentHookContribution, type AgentProviderRegistration, type providerModelsV1 } from "@chrona-org/provider-kit/contracts";
 import {
   createModelCache, createRemoteClient, digestOf, openTranscriptStore, ProviderError,
    redact, redactTranscript, remoteOutcome, remoteRun, runtimeBridge, syncProviders,
   type RemoteEvent, type RemoteHealth, type RemoteRun, type RuntimeCall, type ToolResult,
-} from "@chrona/provider-kit";
-import { directoryArgs, driverLabels, fileReadArgs, operationId as operationIdSchema, restrictedRun, type RemoteDriver } from "@chrona/provider-kit/transport/remote-protocol";
-import { attachPiSubagents } from "@chrona/provider-kit/drivers/pi/adapter/subagent-transcript";
-import { createPreviewBridge } from "@chrona/provider-kit/transport/preview-bridge";
+} from "@chrona-org/provider-kit";
+import { directoryArgs, driverLabels, fileReadArgs, operationId as operationIdSchema, restrictedRun, type RemoteDriver } from "@chrona-org/provider-kit/transport/remote-protocol";
+import { attachPiSubagents } from "@chrona-org/provider-kit/drivers/pi/adapter/subagent-transcript";
+import { createPreviewBridge } from "@chrona-org/provider-kit/transport/preview-bridge";
 import { openHosts, providerId, revision, secretName, type Host } from "./hosts-config";
 import { endpoints, inject, inspectInput, settingsInput, startInput, transcriptInput } from "./schema";
 

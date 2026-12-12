@@ -2,10 +2,10 @@ import { parseArgs } from "node:util";
 import { mkdir, realpath, writeFile, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { createHash } from "node:crypto";
-import { createCodexDriver } from "@chrona/provider-kit/drivers/codex";
-import { createPiDriver } from "@chrona/provider-kit/drivers/pi";
-import { createDirectoryBrowser } from "@chrona/provider-kit/transport/directories";
-import { createRemoteDaemon } from "@chrona/provider-kit/transport/remote-daemon";
+import { createCodexDriver } from "@chrona-org/provider-kit/drivers/codex";
+import { createPiDriver } from "@chrona-org/provider-kit/drivers/pi";
+import { createDirectoryBrowser } from "@chrona-org/provider-kit/transport/directories";
+import { createRemoteDaemon } from "@chrona-org/provider-kit/transport/remote-daemon";
 
 declare const DAEMON_GUARDIAN: string;
 declare const DAEMON_GUARDIAN_TARGET: string;

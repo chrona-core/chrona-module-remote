@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { moduleManifestSchema } from "@chrona-org/provider-kit/contracts";
 import { installTestModuleVersion } from "../Chrona/packages/kernel/src/__testing__/module-release-test-fixture";
 import { callSync, kernelOrigin } from "../Chrona/packages/kernel/src/modules/module-calls";
 import { createRuns, liveRuns } from "../Chrona/packages/kernel/src/execution/runs";
