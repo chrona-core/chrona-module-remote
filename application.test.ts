@@ -104,7 +104,7 @@ test("[REMOTE-001] [REMOTE-002] [REMOTE-004] application settings sort hosts, pu
   const original = registrations.get(providerId)!;
   expect(original).toMatchObject({ name: "Fixture node · Pi", protocolVersion: 1, capabilities: remoteCapabilities,
     endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", inspect: "inspect" },
-    inspections: ["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider", version: 1 })),
+    inspections: [...["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider", version: 1 })), { query: "preview", scope: "provider", version: 2 }],
     configuration: { tool: "settings" },
   });
   expect(original.configuration?.revision).toMatch(/^[0-9a-f]{64}$/);

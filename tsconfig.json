@@ -1,5 +1,35 @@
 {
-  "compilerOptions": { "target": "ESNext", "module": "Preserve", "moduleResolution": "Bundler", "jsx": "react-jsx", "strict": true, "skipLibCheck": true, "noEmit": true, "types": ["bun-types"] },
-  "include": ["*.ts", "*.tsx"],
-  "exclude": ["dist", "index.ts", "test-entry.ts", "chat.integration.test.ts"]
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "Preserve",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": [
+      "bun"
+    ],
+    "paths": {
+      "chrona": [
+        "./.chrona/chrona/sdk.d.ts"
+      ],
+      "chrona/*": [
+        "./.chrona/chrona/*.d.ts"
+      ]
+    }
+  },
+  "include": [
+    "*.ts",
+    "*.tsx"
+  ],
+  "exclude": [
+    "dist",
+    "index.ts",
+    "test-entry.ts",
+    "chat.integration.test.ts",
+    "**/*.test.ts",
+    "**/*.fixture.ts",
+    "playwright.config.ts"
+  ]
 }

@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtemp, mkdir, readFile, realpath, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { digestOf, eventFrame, type RemoteRun, type ToolResult } from "../chrona-provider-kit/src";
+import { digestOf, eventFrame, type RemoteRun, type ToolResult } from "@chrona/provider-kit";
 import { buildDaemon } from "./build";
 
 const token = "fake-daemon-validation-token-53cd";

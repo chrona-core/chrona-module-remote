@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { buildProcessHelper } from "../Chrona/packages/process/scripts/build-helper";
+import { join } from "node:path";
+import { buildProcessHelper } from "@chrona/process/build-helper";
 
 const linux = process.platform === "linux";
 const buildScript = join(import.meta.dir, "build.ts");
@@ -13,20 +13,8 @@ const buildProbe = (script: string, outdir: string, env: Record<string, string>)
 test.skipIf(!linux)("[REMOTE-017] daemon build fails without a compiler or matching prebuilt guardian", async () => {
   const root = await mkdtemp(join(tmpdir(), "chrona-remote-build-missing-"));
   try {
-    // Reuse source inputs while omitting Chrona's optional locally built bin directory.
-    const remote = join(root, "remote"), processDir = join(root, "Chrona", "packages", "process");
-    const outdir = join(root, "out"), workspace = dirname(import.meta.dir);
-    await mkdir(remote);
-    await mkdir(processDir, { recursive: true });
-    for (const source of ["native", "scripts", "src"]) {
-      await symlink(join(workspace, "Chrona", "packages", "process", source), join(processDir, source));
-    }
-    for (const repo of ["chrona-provider-kit", "chrona-module-pi"]) {
-      await symlink(join(workspace, repo), join(root, repo));
-    }
-    await symlink(join(import.meta.dir, "schema.ts"), join(remote, "schema.ts"));
-    await writeFile(join(remote, "build.ts"), await readFile(buildScript));
-    const result = buildProbe(join(remote, "build.ts"), outdir, { PATH: root });
+    const outdir = join(root, "out");
+    const result = buildProbe(buildScript, outdir, { PATH: root });
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain(`No matching process guardian for linux-${process.arch}`);
     expect(result.stderr.toString()).toContain("CHRONA_PROCESS_HELPER");

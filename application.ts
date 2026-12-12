@@ -1,3 +1,4 @@
+import { createOutput } from "@chrona/provider-kit/shell/output";
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -7,10 +8,10 @@ import {
   createModelCache, createRemoteClient, digestOf, openTranscriptStore, ProviderError,
    redact, redactTranscript, remoteOutcome, remoteRun, runtimeBridge, syncProviders,
   type RemoteEvent, type RemoteHealth, type RemoteRun, type RuntimeCall, type ToolResult,
-} from "../chrona-provider-kit/src";
-import { directoryArgs, driverLabels, fileReadArgs, operationId as operationIdSchema, restrictedRun, type RemoteDriver } from "../chrona-provider-kit/src/transport/remote-protocol";
-import { attachPiSubagents } from "../chrona-provider-kit/src/drivers/pi/adapter/subagent-transcript";
-import { createPreviewBridge, previewRequest } from "../chrona-provider-kit/src/transport/preview-bridge";
+} from "@chrona/provider-kit";
+import { directoryArgs, driverLabels, fileReadArgs, operationId as operationIdSchema, restrictedRun, type RemoteDriver } from "@chrona/provider-kit/transport/remote-protocol";
+import { attachPiSubagents } from "@chrona/provider-kit/drivers/pi/adapter/subagent-transcript";
+import { createPreviewBridge } from "@chrona/provider-kit/transport/preview-bridge";
 import { openHosts, providerId, revision, secretName, type Host } from "./hosts-config";
 import { endpoints, inject, inspectInput, settingsInput, startInput, transcriptInput } from "./schema";
 
@@ -41,9 +42,10 @@ function declaration(host: Host, driver: RemoteDriver, images: boolean): AgentPr
   const label = driverLabels[driver];
   return { id: providerId(host, driver), name: `${host.name.slice(0, 97 - label.length)} · ${label}`, protocolVersion: 1,
     capabilities: { conversation: true, completion: false, native: false, images, interactions: false, resume: true,
-      liveTranscript: true, ...(driver === "pi" && { restrictedDelegation: true }), remote: true },
+      liveTranscript: true, incrementalOutput: true, ...(driver === "pi" && { restrictedDelegation: true }), remote: true },
     endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", ...(host.removed ? {} : { inspect: "inspect" }) },
-    inspections: host.removed ? undefined : ["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider", version: 1 })), configuration: { tool: "settings", revision: revision(host) },
+    inspections: host.removed ? undefined : [...["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider" as const, version: 1 })),
+      { query: "preview", scope: "provider", version: 2 }], configuration: { tool: "settings", revision: revision(host) },
   };
 }
 
@@ -199,6 +201,8 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     if (following.has(id) || stopping.signal.aborted) return;
     const work = (async () => {
       const binding = live.get(id);
+      let output: ReturnType<typeof createOutput> | undefined;
+      let outputToken: string | undefined;
       let delay = 125;
       let launchPending = Boolean(binding);
       while (!stopping.signal.aborted) {
@@ -260,7 +264,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
                 if (binding.run.images?.length && !acceptsImages(health, row.driver)) {
                   throw new ProviderError("invalid", "The remote driver does not support image input");
                 }
-                await remote.start({ ...binding.run, ...(row.driver === "pi" && health?.beforeAgentStart ? { beforeAgentStart: true } : {}) });
+                await remote.start({ ...binding.run, ...(health?.beforeAgentStart ? { beforeAgentStart: true } : {}) });
               }
             }
             catch (error) {
@@ -297,6 +301,11 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
           } finally {
             if (pollWake.get(id) === poll) pollWake.delete(id);
           }
+          if (binding && !output) {
+            outputToken = token;
+            output = createOutput(value => bridge.event(binding.callbacks, { kind: "output", value }),
+              error => log("output_delivery_failed", error), () => outputToken ? [outputToken] : []);
+          }
           for (const { seq, event } of frames) {
             if (stopping.signal.aborted) return;
             if (event.kind === "transcript_item") {
@@ -308,6 +317,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
               if (binding) {
                 binding.partial = redact(event.text, [token], 24_000);
                 binding.thinking = event.thinking;
+                if (!event.thinking) output?.snapshot(event.text);
               }
               checkpoint.run(seq, null, null, id);
             } else if (event.kind === "live_tool") {
@@ -335,6 +345,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
               }
               checkpoint.run(seq, null, null, id);
             } else if (event.kind === "settled") {
+              await output?.close();
               await settleLocally({ ...operation(id), seq }, redactTranscript(event.outcome, [token]), binding);
               return;
             }
@@ -367,13 +378,11 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       Object.hasOwn(providerOptions ?? {}, "chronaRestrictedParentRunId") || Object.hasOwn(providerOptions ?? {}, "chronaRestrictedRoot");
     const parentId = operationIdSchema.safeParse(chronaRestrictedParentRunId);
     const driver = driverFor(input.providerId);
-    const boundary = driver === "codex" ? "\n\nExecution environment: Codex is running on the remote host in a read-only sandbox. Chrona tools are unavailable in this session."
-      : restricted ? "\n\nExecution environment: Only the supplied Chrona tools are available. Do not pass remote paths as local Chrona paths."
-      : "\n\nExecution environment: Native bash/read/write/edit operate on the remote Pi host. All m_* tools run on the local Chrona host. The two filesystems are separate. Do not pass remote paths as local Chrona paths.";
-    const author = !restricted && tools.some(tool => tool.name.startsWith("m_author_")) ? "\nFor Chrona module authoring, omit to in m_author_template to receive starter files inline. When the selected files are available in a local workspace, call m_author_submit with top-level item and material, using the absolute local path as material.from. For material already imported into Author, m_author_validate takes top-level path and runTests. Native tools on this remote host cannot write the local build directory." : "";
+    const boundary = restricted ? "Execution environment: Only the supplied Chrona tools are available. Do not pass remote paths as local Chrona paths."
+      : `Execution environment: Native tools operate on the remote ${driverLabels[driver]} host. Chrona tools run on the local Chrona host. The filesystems are separate. Do not pass remote paths as local Chrona paths.`;
     const request = { operationId, cwd: remoteCwd, contextKey: digestOf(sessionDir), sessionId, deadline, prompt,
-      systemPrompt: `${systemPrompt}${boundary}${author}`, model: model ?? modelOverride, providerOptions: providerOptions ? options : undefined,
-      ...(input.images?.length ? { images: input.images } : {}), tools: driver === "codex" ? [] : tools.map(({ reference: _reference, ...tool }) => tool) };
+      systemPrompt: [systemPrompt, boundary].filter(Boolean).join("\n\n"), model: model ?? modelOverride, providerOptions: providerOptions ? options : undefined,
+      ...(input.images?.length ? { images: input.images } : {}), tools: tools.map(({ reference: _reference, ...tool }) => tool) };
     return change(async () => {
       const host = findHost(input.providerId);
       const prior = find.get(operationId);
@@ -414,7 +423,8 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   async function inspect(input: z.infer<typeof inspectInput>) {
     const driver = driverFor(input.providerId);
     const host = findHost(input.providerId);
-    if (input.version !== 1 || input.operationId || !host?.enabled || host.removed || revision(host) !== input.configurationRevision ||
+    if (input.version !== 1 && !(input.query === "preview" && input.version === 2) ||
+        input.operationId || !host?.enabled || host.removed || revision(host) !== input.configurationRevision ||
         driver === "codex" && !hosts.hasCodex(host.slug)) {
       throw new ProviderError("conflict", "Remote provider configuration changed or is unavailable");
     }
@@ -431,9 +441,11 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       return { query: input.query, version: 1, data: redactTranscript(await remote.directories(args), [token]) };
     }
     if (input.query === "preview") {
-      const args = previewRequest.parse(input.args);
-      const { remote } = await client(host);
-      return { query: input.query, version: 1, data: previews.offer(signal => remote.preview(args, signal)) };
+      const data = await previews.inspect(input.version, input.args, async (args, signal) => {
+        const { remote } = await client(host, driver);
+        return remote.preview(args, signal);
+      });
+      return { query: input.query, version: input.version, data };
     }
     if (input.query === "file") {
       const { remote, token } = await client(host);

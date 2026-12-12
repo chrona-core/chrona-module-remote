@@ -6,8 +6,8 @@ import { agentProviderRegisterInput } from "@chrona/contracts/steward";
 import { toolSchemas } from "../chrona-module-pi/schema";
 import { createPiApplication } from "../chrona-module-pi/application";
 import { buildPiApplication } from "../chrona-module-pi/build";
-import { createPiSessions } from "../chrona-provider-kit/src/drivers/pi/adapter/pi-provider";
-import { digestOf, remoteStatus } from "../chrona-provider-kit/src";
+import { createPiSessions } from "@chrona/provider-kit/drivers/pi/adapter/pi-provider";
+import { digestOf, remoteStatus } from "@chrona/provider-kit";
 import { createRemoteApplication } from "./application";
 import { buildDaemon } from "./build";
 

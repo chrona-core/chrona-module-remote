@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { z } from "zod";
-import { digestOf, ProviderError } from "../chrona-provider-kit/src/shell/operations";
+import { digestOf, ProviderError } from "@chrona/provider-kit/shell/operations";
 
 export const secretName = "remote_provider_tokens";
 export const slug = z.string().regex(/^[a-z][a-z0-9_]{0,39}$/);

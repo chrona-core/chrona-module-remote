@@ -79,8 +79,8 @@ test("Chat through the built remote module supports multiple hosts, confirmation
       return { id: run.id, done };
     }
     const first = await send("first", "first turn");
-    const waiting = await until(() => chatStore.reconcile(conversation.id), value => Boolean(value.active?.interactions.length));
-    expect(waiting.active).toMatchObject({ liveReply: "remote streamed" });
+    const waiting = await until(() => chatStore.reconcile(conversation.id), value =>
+      Boolean(value.active?.interactions.length) && value.active?.liveReply === "remote streamed");
     expect(fixture.admittedCwd).toBe(projectPath);
     const card = waiting.active!.interactions[0];
     await chatStore.operate(conversation.id, "confirm", "answer", { questionId: card.id, answer: { decision: "submit", value: 0 } });
@@ -124,6 +124,7 @@ test("Chat through the built remote module supports multiple hosts, confirmation
     await invalidTurn.done;
     const afterInvalid = await until(() => chatStore.reconcile(conversation.id), value => !value.active);
     expect(JSON.stringify(afterInvalid.messages)).toContain("handled validation error");
+    chatStore.observations.scopeTool({ enabled: true, expectedRevision: chatStore.observations.scopeTool().revision });
     const hook = await send("hook", "  hook turn  \n");
     await hook.done;
     expect(hookOutputs).toEqual([{ output: [{ reference: "  hook turn  \n" }] }]);

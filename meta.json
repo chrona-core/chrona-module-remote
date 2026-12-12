@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "title": "Remote",
+  "titleZh": "远程执行",
+  "description": "通过远程 Chrona Provider daemon 使用 Pi 或 Codex。",
+  "descriptionEn": "Use Pi or Codex through a remote Chrona provider daemon.",
+  "category": "Providers",
+  "categoryZh": "执行提供方",
+  "icon": "server"
+}

@@ -221,29 +221,6 @@
               "type": "string"
             }
           },
-          "content": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string"
-                },
-                "dir": {
-                  "type": "string"
-                },
-                "writable": {
-                  "type": "boolean"
-                }
-              },
-              "required": [
-                "name",
-                "dir",
-                "writable"
-              ],
-              "additionalProperties": false
-            }
-          },
           "providerOptions": {
             "type": "object",
             "properties": {},
@@ -390,7 +367,10 @@
                   },
                   "stopEvidence": {
                     "type": "string",
-                    "const": "provider_idle"
+                    "enum": [
+                      "provider_idle",
+                      "turn_cancelled"
+                    ]
                   }
                 },
                 "additionalProperties": false

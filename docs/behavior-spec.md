@@ -34,7 +34,7 @@
 | REMOTE-013 | 用户查看已准入的远端文件或目录 | `inspect` v1 `preview` | 返回所选主机绑定的临时预览引用，消费方可读取状态、目录或文件流 | 文件 revision 改变、主机离线或有效期届满时明确失败；不切换到另一主机读取 | `Integration` `application.test.ts`（`[REMOTE-013]`，两个 loopback 主机验证原主机的状态、目录和 Range 文件流、引用单次消费、版本冲突、超时和离线时无回退） | `tested` |
 | REMOTE-014 | daemon 发行材料与必要宿主资源就绪 | 启动 daemon | 启动指定监听地址，输出 `listening` 事件与 URL；连接通过凭据授权，可选 TLS | 缺少必要配置、Pi 可执行文件、进程监督资源或 TLS 配置不完整时启动失败；无法实际监督进程时拒绝执行 | `Integration` `daemon.test.ts`（`[REMOTE-014]`，本次构建发行 daemon，验证监听公告、HTTP/TLS、凭据、缺配置/Pi/监督资源/配对证书及监督失效时不执行） | `tested` |
 | REMOTE-015 | 主机登记、操作连接、回调或远端释放出现失败 | 读取公开工具结果及运行日志 | 明确错误分类或未确认状态；相应记录包含组件、事件和失败原因 | 对账可随连接恢复继续；隐藏敏感值，不将失败描述推断为成功 | `Integration` `application.test.ts`（`[REMOTE-015]`，真实应用与 loopback 验证登记失败时继续处理其他主机、刷新恢复、回调与 HTTP 失败的结构化日志、凭据隐藏、原操作重连及释放失败保留终态） | `tested` |
-| REMOTE-016 | daemon 通过 `--codex` 配置 Codex CLI | Remote 同步主机并选择 `remote-<slug>-codex` | 分别登记 Pi 和 Codex；以独立的 Codex 线程提供模型分页、实时文本、续接、注入与中断，已有 Pi 操作沿原路由读取 | Codex daemon 宣告图片能力时传输内联图片；线程绑定 Chrona 会话，原生执行使用只读沙箱且禁用交互授权，受限委派与 Chrona 工具不接入 | `Integration` `codex.test.ts`（`[REMOTE-016]`） | `tested` |
+| REMOTE-016 | daemon 通过 `--codex` 配置 Codex CLI | Remote 同步主机并选择 `remote-<slug>-codex` | 分别登记 Pi 和 Codex；以独立的 Codex 线程提供模型分页、实时文本、续接、注入与中断，已有 Pi 操作沿原路由读取 | Codex daemon 宣告图片能力时传输内联图片；线程绑定 Chrona 会话，原生执行使用工作区可写沙箱且禁用交互授权，受限委派与 Chrona 工具不接入 | `Integration` `codex.test.ts`（`[REMOTE-016]`） | `tested` |
 | REMOTE-017 | 在 Linux x64/arm64 或 macOS 上准备原生 guardian | 构建 daemon | `daemon.js` 内嵌本机可用的 guardian，构建通过运行 Bun 验证本平台的停止范围。可用绝对路径 `CHRONA_PROCESS_HELPER` 指定制品，也可由原生 C 工具链构建 | 指定 helper 无法使用，或本机构建及默认预构建制品都无法提供可用的 guardian 时，构建报错且不写出新的 `daemon.js` | `Integration` `build.test.ts`（`[REMOTE-017]`，缺失、显式 helper、Linux 架构不匹配及 macOS 缺少组停止证明） | `tested` |
 
 ## 3. 模块级不变量与状态转换

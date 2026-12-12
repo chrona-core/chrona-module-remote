@@ -4,14 +4,15 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { createScriptSandbox } from "../../Chrona/packages/host/src/runtime/script-sandbox";
+import { createModulePackages } from "../../Chrona/packages/host/src/packages/module-packages";
 import { testDb } from "../../Chrona/packages/kernel/src/__testing__/test-db";
 import { snapshotModuleMaterial, storeVersionMaterial } from "../../Chrona/packages/kernel/src/modules/module-artifacts";
 import { moduleSupervisor } from "../../Chrona/packages/kernel/src/modules/module-supervisor";
 import { registerSystemModules } from "../../Chrona/packages/kernel/src/system/system-modules";
 import type { StewardPorts } from "../../Chrona/packages/kernel/src/ports";
 import "../../Chrona/packages/kernel/src/modules/module-effects";
-import { createRemoteDaemon, type AgentDriver, type RemoteOutcome } from "../../chrona-provider-kit/src";
-import { createDirectoryBrowser } from "../../chrona-provider-kit/src/transport/directories";
+import { createRemoteDaemon, type AgentDriver, type RemoteOutcome } from "@chrona/provider-kit";
+import { createDirectoryBrowser } from "@chrona/provider-kit/transport/directories";
 
 export const token = "offline-integration-token-53af";
 export async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean): Promise<T> {
@@ -120,13 +121,16 @@ export async function startRemoteChatFixture({ browser = false } = {}) {
   } });
   cleanup.defer(() => http.stop(true));
   const sandbox = createScriptSandbox({ dataDir });
+  const packages = createModulePackages({ dataDir });
   const ports: StewardPorts = { db, dataDir, sandbox: { ...sandbox.health, startModule: sandbox.startModule }, now: () => new Date(), publicUrl: null,
     secrets: async () => ({ online: token, offline: token }),
-    ...(browser ? { packages: { async install({ dir }: { dir: string }) {
+    packages: browser ? { ...packages, async install(input) {
+      const manifest = await Bun.file(join(input.dir, "module.json")).json();
+      if (manifest.name === "remote") return packages.install(input);
       // The packaged Web runtime and Chat entry do not load external npm modules.
-      await mkdir(join(dir, "node_modules"));
+      await mkdir(join(input.dir, "node_modules"));
       return { errors: [], installed: { npm: true, python: false, packages: {} } };
-    } } } : {}) };
+    } } : packages };
   cleanup.defer(() => moduleSupervisor(ports).stop());
   cleanup.defer(() => {
     for (const receipt of finished.values()) receipt.resolve({ outcome: "failed", sessionId: null, error: null });
