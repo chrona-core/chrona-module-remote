@@ -1094,6 +1094,29 @@
                 "type": "number",
                 "const": 1
               },
+              "banners": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "tone",
+                    "text"
+                  ],
+                  "properties": {
+                    "tone": {
+                      "type": "string",
+                      "enum": [
+                        "warning",
+                        "info"
+                      ]
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
               "sections": {
                 "type": "array",
                 "items": {
@@ -1168,6 +1191,21 @@
               },
               "enabled": {
                 "type": "boolean"
+              },
+              "updatePolicy": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "manual",
+                      "idle",
+                      "notify"
+                    ]
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
               }
             },
             "required": [
@@ -1188,6 +1226,7 @@
         "required": []
       },
       "agentTool": false,
+      "agentCallable": false,
       "visibility": [
         "owner"
       ],

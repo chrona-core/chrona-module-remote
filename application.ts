@@ -13,6 +13,7 @@ import { directoryArgs, driverLabels, fileReadArgs, operationId as operationIdSc
 import { attachPiSubagents } from "@chrona-org/provider-kit/drivers/pi/adapter/subagent-transcript";
 import { createPreviewBridge } from "@chrona-org/provider-kit/transport/preview-bridge";
 import { requireChatWorktreeCaller, workspaceArgs, type WorktreeArgs } from "@chrona-org/provider-kit/transport/workspace";
+import { createUpdates } from './updates';
 import { openHosts, providerId, revision, secretName, type Host } from "./hosts-config";
 import { endpoints, inject, inspectInput, settingsInput, startInput, transcriptInput } from "./schema";
 
@@ -101,9 +102,9 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     mutations = pending.catch(error => log("configuration_failed", error));
     return pending;
   }
-  async function sync(changed?: Host) {
+  async function sync(changed?: Host, verified?: Awaited<ReturnType<ReturnType<typeof createRemoteClient>['health']>>) {
     const providers = await Promise.all(hosts.list().map(async host => {
-      const health = host.enabled && !host.removed ? await client(host).then(({ remote }) => remote.health()).catch(() => null) : null;
+      const health = verified && host.slug === changed?.slug ? verified : host.enabled && !host.removed ? await client(host).then(({ remote }) => remote.health()).catch(() => null) : null;
       const registrations = [declaration(host, "pi", acceptsImages(health, "pi"), health)];
       if (health?.drivers?.some(driver => driver.driver === "codex")) hosts.rememberCodex(host.slug);
       if (hosts.hasCodex(host.slug)) registrations.push(declaration(host, "codex", acceptsImages(health, "codex")));
@@ -127,8 +128,20 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     if (!token) throw new ProviderError("invalid", "Remote credential is missing");
     return { token, remote: createRemoteClient(host.endpoint, token, transport, driver) };
   }
+  const updates = createUpdates(db, transport, async host => (await client(host)).token,
+    async host => {
+      const candidate = await (await client(host)).remote.health();
+      if (!candidate.available || candidate.drivers?.some(driver => !driver.available) ||
+          (hosts.hasCodex(host.slug) && !candidate.drivers?.some(driver => driver.driver === 'codex')))
+        throw Error('Candidate health unavailable');
+      await change(async () => {
+        if (hosts.get(host.slug)?.endpoint !== host.endpoint) throw Error('Host changed');
+        await sync(host, candidate);
+      });
+    }, host => { const now = hosts.get(host.slug); return !!now && revision(now) === revision(host); }, stopping.signal);
   function findHost(id: string) { return hosts.list().find(host => providerId(host, driverFor(id)) === id); }
   async function health(host?: Host, checkDisabled = false, driver: RemoteDriver = "pi") {
+    if (host && !checkDisabled && updates.pending(host)) return unavailable('节点维护中', driver);
     if (!host || host.removed || !host.enabled && !checkDisabled) return unavailable("Remote host is disabled or removed", driver);
     try {
       const { remote, token } = await client(host, driver);
@@ -394,6 +407,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       const prior = find.get(operationId);
       if (prior && prior.digest !== digest) throw new ProviderError("conflict", "Remote operation input changed");
       if (!prior) {
+        if (host && updates.pending(host)) throw new ProviderError('conflict', '节点更新中，暂不接受新任务');
         insert.run(operationId, host?.slug ?? "", host?.endpoint ?? "", sessionDir, digest, Number(restricted), driver);
         let error: string | undefined;
         if (!host?.enabled || host.removed || revision(host) !== input.configurationRevision || driver === "codex" && !hosts.hasCodex(host.slug)) {
@@ -541,26 +555,39 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   async function settingsView() {
     const tokens = await credentials();
     const items = await Promise.all(hosts.list().filter(host => !host.removed).map(host => view(host, tokens)));
-    return { version: 1, sections: [{ id: "remote", title: "远端主机", fields: [{
+    const nodes = items.map(item => updates.describe(hosts.get(item.slug)!));
+    const banners = nodes.flatMap((node, i) => !items[i].enabled ? [] : [
+      { tone: node.mode === 'notify' && node.actions.some(action => action.id.startsWith('update-')) ? 'warning' : 'info', text: node.detail },
+      ...node.history.map(text => ({ tone: 'info', text })),
+    ]);
+    return { version: 1, ...(banners.length && { banners }), sections: [{ id: "remote", title: "远端主机", fields: [{
       key: "hosts", kind: "collection", label: "主机", itemKey: "slug", itemTitleField: "name", itemSubtitleField: "endpoint", addLabel: "添加远端主机",
       fields: [
         { key: "slug", kind: "string", label: "主机标识", required: true, immutableOnEdit: true },
         { key: "name", kind: "string", label: "显示名称", required: true },
         { key: "endpoint", kind: "string", label: "服务地址", required: true, placeholder: "https://host.example" },
         { key: "enabled", kind: "boolean", label: "启用", defaultValue: true },
+        { key: 'updatePolicy', kind: 'select', label: '节点更新策略', placeholder: '手动', options: [
+          { value: 'manual', label: '手动' }, { value: 'notify', label: '仅在设置中提醒' }, { value: 'idle', label: '空闲时自动更新' },
+        ] },
       ],
       secretBinding: { secretName, fieldFromItemKey: true, inputLabel: "Bearer Token", requiredOnCreate: true },
-      rowAction: { id: "test", label: "测试连接" },
-    }] }], values: { hosts: items.map(host => {
+      rowAction: { id: "test", label: "测试连接" }, rowActions: nodes.flatMap(node => node.actions),
+    }] }], values: { hosts: items.map((host, index) => {
       const probe = hostProbes.get(host.slug), current = hosts.get(host.slug);
       const available = current && probe?.revision === revision(current) ? probe.available : undefined;
       const label = !host.enabled ? "已停用" : !host.tokenConfigured ? "缺少凭据" : available === undefined ? "待测试" : available ? "在线" : "离线";
-      return { ...host, _status: { tone: available === true ? "success" : available === false || !host.tokenConfigured ? "warning" : "info", label, detail: providerId(host) } };
+      return { ...host, updatePolicy: nodes[index].mode, _actions: nodes[index].actions.map(item => item.id), _status: { tone: available === true ? "success" : available === false || !host.tokenConfigured ? "warning" : "info", label, detail: providerId(host) } };
     }) } };
   }
-  async function saveHost(raw: unknown, remove = false) {
+  async function saveHost(raw: unknown, remove = false, mode?: string) {
     return change(async () => {
+      const previous = hosts.get((raw as Host).slug);
+      if (previous && updates.changing(previous) && (remove || !(raw as Host).enabled || (raw as Host).endpoint !== previous.endpoint))
+        throw new ProviderError('conflict', '请先取消或完成节点更新');
       const host = remove ? hosts.remove(endpoints["remove-host"].input.parse(raw).slug) : hosts.put(endpoints["save-host"].input.parse(raw));
+      if (previous && (remove || previous.endpoint !== host.endpoint)) updates.forget(previous);
+      if (!remove && mode !== undefined) updates.setPolicy(host, mode || 'manual');
       registrationDirty = true;
       await sync(remove ? undefined : host);
       return view(host);
@@ -569,8 +596,11 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   return {
     async activate() { registrationDirty = true; await change(sync); },
     resume() { for (const row of open.all()) follow(row.operationId); },
-    async refresh() { if (registrationDirty) await change(() => sync()); },
-    async stop() { previews.stop(); stopping.abort(); await Promise.all([...following.values(), ...executingTools.values()]); db.close(); },
+    async refresh() {
+      if (registrationDirty) await change(() => sync());
+      await Promise.all(hosts.list().map(host => updates.refresh(host)));
+    },
+    async stop() { previews.stop(); stopping.abort(); await Promise.all([updates.close(), ...following.values(), ...executingTools.values()]); db.close(); },
     async handle(name: keyof typeof endpoints, raw: unknown, caller?: { kind?: string; module?: string }) {
       if (name === "worktree") {
         requireChatWorktreeCaller(caller);
@@ -585,8 +615,15 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       }
       if (name === "settings") {
         const settings = settingsInput.parse(raw);
+        const manager = caller?.kind === 'owner' || caller?.kind === 'module' && caller.module === 'web';
         if (settings.action === "item-action") {
           const host = hosts.get(settings.itemKey!);
+          if (settings.actionId !== 'test') {
+            if (!host || !host.enabled || host.removed || !manager)
+              throw new ProviderError('forbidden', '仅允许用户管理已启用节点');
+            return { ok: true, message: await updates.act(host, settings.actionId!) };
+          }
+          if (host) await updates.refresh(host, false);
           const started = performance.now();
           const result = await health(host, true);
           if (host) hostProbes.set(host.slug, { revision: revision(host), available: result.available });
@@ -600,7 +637,11 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
             return { ok: true, message: `连接成功（${latency} ms），模型列表暂不可读` };
           }
         }
-        if (settings.action === "upsert-item") await saveHost(settings.item);
+        if (settings.action === 'upsert-item') {
+          const { updatePolicy, ...host } = settings.item!;
+          if (updatePolicy !== undefined && !manager) throw new ProviderError('forbidden', '需要用户操作');
+          await saveHost(host, false, updatePolicy);
+        }
         if (settings.action === "delete-item") await saveHost({ slug: settings.itemKey }, true);
         return settingsView();
       }

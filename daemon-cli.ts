@@ -1,3 +1,4 @@
+import { managedDaemon, operationCount } from './daemon-maintenance';
 import { parseArgs } from "node:util";
 import { mkdir, realpath, writeFile, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
@@ -79,9 +80,17 @@ export async function main(args = process.argv.slice(2)) {
   const listenHost = endpoint[1].replace(/^\[|\]$/g, "");
   const cert = values["tls-cert"], key = values["tls-key"];
   if (Boolean(cert) !== Boolean(key)) throw new Error("Set both --tls-cert and --tls-key to enable TLS");
+  const managedRoot = process.env.CHRONA_MANAGED_ROOT;
+  const managed = managedRoot ? managedDaemon(managedRoot, token, operationCount(state, !!codex), daemon.fetch, async () => {
+    clearInterval(timer);
+    await server.stop(false);
+    await daemon.close();
+    process.exit(75);
+  }, undefined, { configuredPi: values['pi-version'], codex: !!codex }) : undefined;
   const server = Bun.serve({ hostname: listenHost, port: Number(endpoint[2]),
     ...(cert && key ? { tls: { cert: Bun.file(cert), key: Bun.file(key) } } : {}),
-    maxRequestBodySize: daemon.maxBody, fetch: daemon.fetch });
+    maxRequestBodySize: daemon.maxBody, fetch: managed?.fetch ?? daemon.fetch });
+  const timer = managed ? setInterval(managed.drain, 1000) : undefined;
   console.log(JSON.stringify({ event: "listening", url: server.url.origin }));
   return server;
 }

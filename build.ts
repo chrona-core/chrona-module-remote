@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { spawnSync } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
@@ -103,6 +104,12 @@ export async function buildDaemon(outdir: string) {
 export async function buildModule(output: string) {
   const outdir = resolve(output);
   await buildDaemon(outdir);
+  const launcher = await Bun.build({ entrypoints: [join(import.meta.dir, 'launcher-cli.ts')], target: 'bun', outdir, naming: 'launcher.js', minify: true });
+  if (!launcher.success) throw new AggregateError(launcher.logs, 'Launcher build failed');
+  if (outdir === import.meta.dir && !process.env.CHRONA_BUILD_SOURCE_COMMIT) {
+    const sha256 = createHash('sha256').update(await readFile(join(outdir, 'daemon.js'))).digest('hex');
+    await writeFile(join(outdir, 'daemon-release.json'), JSON.stringify({ sha256, platform: process.platform, arch: process.arch }) + '\n');
+  }
   const manifest = providerManifest({ name: "remote", description: "Remote Pi and Codex providers for Chrona Chat", entry: "index.ts", tests: ["test-entry.ts"],
     keepAlive: true, activated: true, uses: ["agent.register", "runtime-callback.event", "runtime-callback.before-agent-start", "tool-delegation.invoke", "secrets.get"],
     effects: ["network"], data: { schema: 1 }, secrets: ["remote_provider_tokens"] }, {
@@ -118,10 +125,11 @@ export async function buildModule(output: string) {
     readFile(fileURLToPath(import.meta.resolve(path)), "utf8")));
   await writeFile(join(outdir, "THIRD-PARTY-NOTICES.txt"), licenses.join("\n"));
   await stageModuleMaterial(outdir, { sourceDirectory: import.meta.dir,
-    source: ["LICENSE", "README.md", "application.ts", "build.ts", "bun.lock", "daemon-cli.ts", "docs/behavior-spec.md",
+    source: ["LICENSE", "README.md", "application.ts", "build.ts", "bun.lock", "daemon-cli.ts", "daemon-maintenance.ts", "daemon-release.json", "docs/behavior-spec.md",
+      "launcher-cli.ts", "launcher.ts", "maintenance.ts", "prepare-launcher.ts", "updates.ts",
       "hosts-config.ts", "index.ts", "material-test.ts", "meta.json", "module.json", "package.json", "runtime.ts",
       "schema.ts", "test-entry.ts", "tsconfig.json"],
-    artifacts: ["runtime.js", "material-test.js", "daemon.js", "THIRD-PARTY-NOTICES.txt"],
+    artifacts: ["runtime.js", "material-test.js", "daemon.js", "launcher.js", "THIRD-PARTY-NOTICES.txt"],
     build: { commands: ["bun run build --release"], toolchain: `Bun ${Bun.version}`, target: "bun" } });
 }
 

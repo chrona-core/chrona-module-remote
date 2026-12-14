@@ -38,6 +38,9 @@
 | REMOTE-017 | 在 Linux x64/arm64 或 macOS 上准备原生 guardian | 构建 daemon | `daemon.js` 内嵌本机可用的 guardian，构建通过运行 Bun 验证本平台的停止范围。可用绝对路径 `CHRONA_PROCESS_HELPER` 指定制品，也可由原生 C 工具链构建 | 指定 helper 无法使用，或本机构建及默认预构建制品都无法提供可用的 guardian 时，构建报错且不写出新的 `daemon.js` | `Integration` `build.test.ts`（`[REMOTE-017]`，缺失、显式 helper、Linux 架构不匹配及 macOS 缺少组停止证明） | `tested` |
 | REMOTE-018 | 启用主机的 Pi daemon 宣告 `commandsVersion: 1` | 登记 Provider，按活动 operationId 调用 `inspect` 的 `commands` v1 | 仅为该 Pi Provider 登记 run scope，转发固定操作对应的命令目录 | 旧 daemon、Codex 和移除的主机不声明此能力；查询拒绝错误 Provider、未派发、停止中或已结束的操作 | `Integration` `application.test.ts`、`daemon.test.ts`（`[CHAT-080]`） | `tested` |
 | REMOTE-020 | Pi daemon 宣告模板预览 | 当前 operation 按名检查 template v1 | 读取已登记模板正文，不启动模型 | 结束后失效，旧 daemon 不宣告 | Integration restricted-runner.test.ts CHAT-088 | tested |
+| REMOTE-021 | 托管节点收到指定版本 | 准备更新、取消或等待空闲 | 只从固定官方源下载并比对 SHA-256，排空 Pi、Codex 和在途请求 | 拒绝非授权、参数扩展和摘要错误，未结操作不强停 | `Integration` `maintenance.test.ts` | `tested` |
+| REMOTE-022 | 用户配置主机 | 选择策略或确认行操作 | 持久保存目标与回执，测试连接更新版本信息，成功登记后确认试运行 | 旧节点提示迁移，过时操作拒绝，失败或回滚后停止自动重复尝试同一版本 | `Integration` `maintenance.test.ts` | `tested` |
+| REMOTE-023 | 独立启动器管理节点 | 准备服务迁移、切换、验证、恢复 | 复用原启动参数，失败恢复上次确认版本 | 不覆盖旧安装，试运行未确认不接收任务，启动器重启后放弃未确认版本 | `Integration` `maintenance.test.ts` | `tested` |
 | REMOTE-019 | 远端 Pi daemon 已协商 workspace v1 | 检查项目，或由 Chat 请求 detached 工作树 | 仅在支持该能力的远程 Pi 登记并接收请求，沿用 daemon 目录策略，创建直接返回 `{path,base}` | 旧 daemon、Codex、禁用或移除的主机不支持。同一请求键不能切换节点重放 | `Integration` `application.test.ts`、`daemon.test.ts`（`[CHAT-086]` / `[CHAT-087]`） | `tested` |
 
 ## 3. 模块级不变量与状态转换

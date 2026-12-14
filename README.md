@@ -21,6 +21,24 @@ Build on Linux x64 or arm64 for the matching architecture. The build embeds a na
 - For glibc deployments, build with a compatible toolchain and runtime, preferably on the oldest glibc version you deploy to. A dynamically linked guardian requires the same ELF interpreter path and compatible shared libraries on the daemon host. For distribution across different Linux environments, use a statically linked guardian and a Bun build compatible with the host's libc.
 - For an existing bundle, `--guardian /absolute/path/to/chrona-process-guardian` overrides the embedded helper and takes precedence over the runtime `CHRONA_PROCESS_HELPER` setting. A bundle moved to a different Linux architecture needs a matching runtime helper or a native C compiler on that host to build one from the embedded source.
 
+### Managed daemon updates
+
+Install the matching `launcher.js` and `daemon.js` from a verified Remote release in a private, writable directory outside the project. Start Bun with the launcher path in place of the daemon path, keeping all existing arguments and the service environment. Run one supervisor per state directory. Direct daemon invocation remains supported without maintenance endpoints.
+
+For a Linux user service with an existing single-line ExecStart override, run the following from the verified release directory. Use a new destination and the path to the effective override. This only prepares files.
+
+```sh
+bun prepare-launcher.ts /absolute/new/directory /absolute/current-override.conf
+```
+
+During an idle maintenance window, install the generated `zz-managed.conf` as the last override, reload the user service manager and restart the node. Check any dependent tunnel. Keep the old override and release until the new service passes its connection check. To undo the initial migration, remove only that new override during an idle window, reload and restart the original service. No routine release requires another service edit.
+
+Remote settings support manual updates by default, reminders in settings, and automatic updates when idle. Test the connection to refresh a node immediately. The Web settings renderer must support collection row actions for the update, cancel and rollback buttons. The module checks hosts every 30 seconds. A saved request can finish after the browser closes. A node needs access to the official repository on raw.githubusercontent.com. Downloads are limited to 8 MiB, must match the installed release digest, and never use node credentials. If main has moved to a different daemon, update Remote first. The launcher itself stays pinned. Keep the authenticated node endpoint on a trusted network or use TLS. Treat its bearer credential as administrative access.
+
+The daemon blocks new launches after staging and waits for outstanding operations on both drivers and in-flight calls. Cancel a queued change before cutover if an operation cannot settle. The candidate has 120 seconds to pass health checks and registration with Remote. Failure, missing confirmation or an interrupted trial restores the last confirmed version. Explicit rollback targets the previous verified file. Failed, cancelled and rolled-back targets require manual retry or a new release. The last 12 events are retained locally, with the most recent four visible in settings. Releases and session data are retained. No updater endpoint accepts a download URL, executable, launch arguments or shell commands.
+
+When preparing a release, build with `bun run build --release` and ship the matching `daemon-release.json`. Store rebuilds with CHRONA_BUILD_SOURCE_COMMIT preserve this published digest even when the build host uses a different native guardian.
+
 ### macOS daemon builds
 
 Build on macOS with `cc` or set `CHRONA_PROCESS_HELPER` to the absolute path of a native guardian. The build verifies that the guardian can run Bun and confirm group shutdown. A bundle from another POSIX target can build the embedded guardian source on first launch, or use `--guardian` to supply the local helper.

@@ -7,30 +7,41 @@
     "build.ts",
     "bun.lock",
     "daemon-cli.ts",
+    "daemon-maintenance.ts",
+    "daemon-release.json",
     "docs/behavior-spec.md",
     "hosts-config.ts",
     "index.ts",
+    "launcher-cli.ts",
+    "launcher.ts",
+    "maintenance.ts",
     "material-test.ts",
     "meta.json",
     "module.json",
     "package.json",
+    "prepare-launcher.ts",
     "runtime.ts",
     "schema.ts",
     "test-entry.ts",
-    "tsconfig.json"
+    "tsconfig.json",
+    "updates.ts"
   ],
   "artifacts": [
     {
       "path": "daemon.js",
-      "sha256": "3c3b6e3e2414e0d4747fe88d44620203a63e2fbaeca217b76e9db39ab7eb43ee"
+      "sha256": "9c502fe9cb6ffb161822fa9e0dc075d84797417a8d221a91a8a5f7ee8ecd9583"
+    },
+    {
+      "path": "launcher.js",
+      "sha256": "5d5917d1d0a4d3b0f39de374a2d4da82775e920596c0ffbc3d311ca1792e062a"
     },
     {
       "path": "material-test.js",
-      "sha256": "6e1a4ce7d89137e3268586cdde1a2784d181754e7a034203f974b539963a806b"
+      "sha256": "ae6858bc3cac51f403adbacfbb8aa744709fef69859d80cd19f082813ed43c10"
     },
     {
       "path": "runtime.js",
-      "sha256": "cb248077d555ae0b52c80ef09b4a9ca61897d923a412e70fcd13c28403e7aecc"
+      "sha256": "e5a7fb6482a6d8e8d3b8662df8c70bc388308400bcb87ef3d8499c68e0dab2bd"
     },
     {
       "path": "THIRD-PARTY-NOTICES.txt",
