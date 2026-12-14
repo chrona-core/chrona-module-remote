@@ -5,7 +5,7 @@
     "": {
       "name": "chrona-module-remote",
       "dependencies": {
-        "@chrona-org/provider-kit": "0.3.0",
+        "@chrona-org/provider-kit": "0.3.1",
         "zod": "4.6.7",
       },
       "devDependencies": {
@@ -19,7 +19,7 @@
     },
   },
   "packages": {
-    "@chrona-org/provider-kit": ["@chrona-org/provider-kit@0.3.0", "", { "dependencies": { "@chrona-org/sdk": "0.4.0-rc.2", "zod": "4.6.7" } }, "sha512-iUqGCQDWCW7okRJj1bfL3oyFDVpppJ/AzENGxkLCmZ2pjprW62IJ2WpDp4hKB+n8/NAArUxEy29Ur5j7MvT+pw=="],
+    "@chrona-org/provider-kit": ["@chrona-org/provider-kit@0.3.1", "", { "dependencies": { "@chrona-org/sdk": "0.4.0-rc.2", "zod": "4.6.7" } }, "sha512-ZRWkkhKkIoNZmK1DUhqG2SMl57WBC21A2RkryVqxVTaGY3WiWFvnic0wq7utHdX3NLYjtfGw+MP5Q/NrTbj/2g=="],
 
     "@chrona-org/sdk": ["@chrona-org/sdk@0.4.0-rc.2", "", {}, "sha512-zEjruoJPv4X0gtpQNYLMhbHD2SmVol/CSkdO9wHhNzgM/+yH6iAeKJdqY+Vriv981DYR0J7DZsspQ1cvJO+YGQ=="],
 
