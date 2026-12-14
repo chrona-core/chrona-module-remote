@@ -13,6 +13,7 @@ const start = {
 
 const validInputs = {
   health: { providerId }, start, inspect: { providerId, query: "models", version: 1 },
+  worktree: { providerId, path: "/workspace", base: "a".repeat(40), requestKey: "request" },
   status: { operationId }, abort: { operationId }, inject: { operationId, message: "steer" }, release: { operationId },
   transcript: { providerId, sessionDir, runId: operationId, limit: 1, page: true, cursor: "1" },
   settings: {}, hosts: {}, "save-host": host, "remove-host": { slug: host.slug }, "test-host": { slug: host.slug },

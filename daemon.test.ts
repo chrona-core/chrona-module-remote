@@ -28,7 +28,11 @@ input.on('close', () => { if (hanging) setInterval(() => {}, 1000); });
 for await (const line of input) {
   const c = JSON.parse(line);
   if (c.type === 'get_state') reply(c, { sessionId: id, model, thinkingLevel: 'low', isStreaming: streaming, pendingMessageCount: 0 });
-  else if (c.type === 'get_commands') reply(c, { commands: [] });
+  else if (c.type === 'get_commands') {
+    if (id !== 'models') appendFileSync(join(process.cwd(), 'command-reads'), 'get_commands\\n');
+    reply(c, { commands: [{ name: 'skill:review', source: 'skill', description: 'Review changes', sourceInfo: { path: '/private/SKILL.md' } },
+      { name: 'fix', source: 'prompt', description: ${JSON.stringify(`Fixture ${token}`)}, template: 'private template' }, { name: 'hotkeys', source: 'builtin' }] });
+  }
   else if (c.type === 'get_session_stats') reply(c, { tokens: { total: 0 } });
   else if (c.type === 'get_available_models') reply(c, { models: [model] });
   else if (c.type === 'get_available_thinking_levels') reply(c, { levels: ['low', 'high'] });
@@ -198,7 +202,7 @@ test("[REMOTE-014] built daemon exposes an authenticated TLS listener and report
   }
 }, 15_000);
 
-test("[PKIT-027] [REMOTE-009] [REMOTE-011] bundled daemon streams Pi, resumes and reconciles stops within the native scope", async () => {
+test("[CHAT-080] [CHAT-086] [CHAT-087] [REMOTE-019] [PKIT-027] [REMOTE-009] [REMOTE-011] bundled daemon binds Pi commands, streams events, resumes and reconciles stops", async () => {
   const darwin = process.platform === "darwin";
   const parked = darwin ? {} : { stopEvidence: "provider_idle" };
   const directory = await realpath(await mkdtemp(join(tmpdir(), "chrona-remote-daemon-test-")));
@@ -247,8 +251,13 @@ test("[PKIT-027] [REMOTE-009] [REMOTE-011] bundled daemon streams Pi, resumes an
   };
   try {
     expect((await daemon.request("health", undefined, false)).status).toBe(401);
-    expect(await (await daemon.request("health")).json()).toMatchObject({ available: true, beforeAgentStart: true,
-      drivers: [{ driver: "pi", capabilities: { images: true } }] });
+    const legacyHealth = await (await daemon.request("health")).json();
+    expect(legacyHealth).toMatchObject({ available: true, beforeAgentStart: true, drivers: [{ driver: "pi", capabilities: { images: true } }] });
+    const newHealth = await (await daemon.request("health", undefined, true, { "Chrona-Run-Commands": "1" })).json();
+    expect(newHealth).toEqual({ ...legacyHealth, commandsVersion: 1 });
+    expect(legacyHealth).not.toHaveProperty("commandsVersion");
+    const commands = "operations/turn-1/commands";
+    expect((await daemon.request(commands)).status).toBe(404);
     expect((await start("with-image", { contextKey: "b".repeat(64), prompt: "verify-image",
       images: [{ mime: "image/png", base64: "Zml4dHVyZQ==" }] })).status).toBe(200);
     expect((await until(async () => (await status("with-image")).outcome ?? undefined)).outcome).toBe("finished");
@@ -261,6 +270,39 @@ test("[PKIT-027] [REMOTE-009] [REMOTE-011] bundled daemon streams Pi, resumes an
       expect((await browse(cwd)).status).toBe(403);
       expect((await start("rejected", { cwd })).status).toBe(403);
     }
+    const repo = join(directory, "allowed", "workspace-review");
+    await mkdir(repo);
+    const git = (...args: string[]) => {
+      const result = Bun.spawnSync(["git", ...args], { cwd: repo, env: {
+        PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "Fixture",
+        GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+      } });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      return result.stdout.toString().trim();
+    };
+    git("init", "-q");
+    await writeFile(join(repo, "tracked.txt"), "baseline\n");
+    git("add", "tracked.txt");
+    git("commit", "-qm", "baseline");
+    const workspaceBase = git("rev-parse", "HEAD");
+    const listing = { path: repo, action: "list" };
+    expect(legacyHealth).not.toHaveProperty("workspaceVersion");
+    expect(await (await daemon.request("health", undefined, true, { "Chrona-Workspace": "1" })).json()).toEqual({ ...legacyHealth, workspaceVersion: 1 });
+    expect((await daemon.request("workspace", listing, false)).status).toBe(401);
+    expect((await daemon.request("workspace", { ...listing, path: profile })).status).toBe(403);
+    expect((await daemon.request("workspace", { ...listing, relative: "../escape" })).status).toBe(403);
+    expect(await (await daemon.request("workspace", listing)).json()).toEqual({ entries: [{ kind: "file", name: "tracked.txt" }], truncated: false });
+    await writeFile(join(repo, "tracked.txt"), `${token}\n`);
+    const review = await (await daemon.request("workspace", { path: repo, action: "review" })).json();
+    expect(review).toEqual({ head: workspaceBase, changes: " M tracked.txt\n", patch: expect.stringContaining("+[redacted]"), truncated: false });
+    const create = { providerId: "remote-fixture-pi", path: repo, base: workspaceBase, requestKey: "detached" };
+    expect((await daemon.request("worktree", create, false)).status).toBe(401);
+    const created = await (await daemon.request("worktree", create)).json() as { path: string; base: string };
+    expect(created).toEqual({ path: expect.stringContaining("/.chrona-worktree-"), base: workspaceBase });
+    expect(await readFile(join(created.path, "tracked.txt"), "utf8")).toBe("baseline\n");
+    await writeFile(join(created.path, "tracked.txt"), "preserve remote edit\n");
+    expect(await (await daemon.request("worktree", create)).json()).toEqual(created);
+    expect(await readFile(join(created.path, "tracked.txt"), "utf8")).toBe("preserve remote edit\n");
     const image = Buffer.alloc(2 * 1024 * 1024, 34);
     Buffer.from('89504e470d0a1a0a', 'hex').copy(image);
     const imagePath = join(project, 'preview.png');
@@ -284,6 +326,14 @@ test("[PKIT-027] [REMOTE-009] [REMOTE-011] bundled daemon streams Pi, resumes an
     expect((await start("turn-1", { cwd: project, tools: [{ name: "m_fixture_echo", description: "echo", parameters: { type: "object" } }] })).status).toBe(200);
     const call = await until(async () => (await events("turn-1")).find(event => event.kind === "tool_call"));
     expect(call).toMatchObject({ key: "call-1", name: "m_fixture_echo", args: { value: "ping" } });
+    expect((await daemon.request(commands, undefined, false)).status).toBe(401);
+    for (let read = 0; read < 2; read++) {
+      expect(await (await daemon.request(commands)).json()).toEqual({ commands: [
+        { name: "skill:review", source: "skill", description: "Review changes" },
+        { name: "fix", source: "prompt", description: "Fixture [redacted]" },
+      ] });
+    }
+    expect(await readFile(join(project, "command-reads"), "utf8")).toBe("get_commands\n");
     const result: ToolResult = { output: "pong" };
     expect((await start("same-context", { cwd: project })).status).toBe(200);
     expect(await until(async () => (await status("same-context")).outcome ?? undefined)).toMatchObject({ outcome: "unavailable", sessionId: null, error: "Remote context is already running" });
@@ -296,6 +346,7 @@ test("[PKIT-027] [REMOTE-009] [REMOTE-011] bundled daemon streams Pi, resumes an
     expect(deliveries.map(delivery => delivery.status)).toEqual([200, 200]);
     const first = await until(async () => (await status("turn-1")).outcome ?? undefined);
     expect(first.outcome).toBe("finished");
+    expect((await daemon.request(commands)).status).toBe(404);
     const transcript = await readFile(join(workspace, "contexts", "a".repeat(64), "sessions", `${first.sessionId}.jsonl`), "utf8");
     expect(JSON.parse(transcript.split("\n")[0]).cwd).toBe(project);
     expect(await events("turn-1")).toContainEqual(expect.objectContaining({ kind: "live_partial", text: 'started "pong"' }));
@@ -400,6 +451,7 @@ test("[PKIT-027] [REMOTE-009] [REMOTE-011] bundled daemon streams Pi, resumes an
     journal.query("INSERT INTO operations (id, digest, launched) VALUES (?, ?, 1)").run(interrupted.operationId, digestOf(interrupted));
     journal.close();
     daemon = await launch();
+    expect(await (await daemon.request("worktree", create)).json()).toEqual(created);
     expect((await start("before-guardian")).status).toBe(200);
     if (darwin) {
       await until(async () => {

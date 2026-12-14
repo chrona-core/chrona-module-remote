@@ -67,8 +67,8 @@ async function createFixture(serve: (request: Request, url: URL) => Response | P
       credentialGate = { started, proceed };
       return { started: started.promise, release: proceed.resolve };
     },
-    async handle<Name extends keyof typeof endpoints>(name: Name, raw: unknown) {
-      const output = await app.handle(name, raw);
+    async handle<Name extends keyof typeof endpoints>(name: Name, raw: unknown, caller?: { kind: string; module?: string }) {
+      const output = await app.handle(name, raw, caller);
       return endpoints[name].output.parse(output) as z.output<(typeof endpoints)[Name]["output"]>;
     },
     [Symbol.asyncDispose]: () => resources.disposeAsync(),
@@ -607,6 +607,59 @@ test("application projects generated daemon capabilities onto public Pi health",
   }), { numRuns: 35 });
 });
 
+test("[CHAT-080] Remote advertises commands for capable Pi and reads only its dispatched operation", async () => {
+  const operationId = "commands-one", codexId = "remote-fixture-node-codex";
+  const base = `/v1/operations/${operationId}`;
+  const started = Promise.withResolvers<void>();
+  const requests: string[] = [];
+  await using fixture = await createFixture(async (request, url) => {
+    if (url.pathname === "/v1/health") {
+      expect(request.headers.get("Chrona-Run-Commands")).toBe("1");
+      return Response.json({ ...daemonHealth, commandsVersion: 1, drivers: ["pi", "codex"].map(driver => ({
+        driver, label: driver, available: true, capabilities: remoteCapabilities, workspaceRoot: "/remote", directoryPolicy,
+      })) });
+    }
+    if (url.pathname === "/v1/operations/start") { started.resolve(); return Response.json({ operationId }); }
+    if (url.pathname === `${base}/commands`) {
+      requests.push(request.method);
+      return Response.json({ commands: [{ name: "skill:review", source: "skill", description: `Review with ${token}` }] });
+    }
+    if (url.pathname === `${base}/abort`) return Response.json({ requested: true });
+    if (url.pathname === `${base}/status`) return Response.json({ operationId, outcome: null, failure: false });
+    if (url.pathname === `${base}/events`) {
+      await Bun.sleep(100);
+      return new Response("", { headers: { "content-type": "text/event-stream" } });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const { handle, registrations } = fixture;
+  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  expect(registrations.get(providerId)!.inspections).toContainEqual({ query: "commands", version: 1, scope: "run" });
+  expect(registrations.get(codexId)!.inspections?.some(item => item.query === "commands")).toBe(false);
+  expect(await handle("health", { providerId })).toEqual(health);
+  const configurationRevision = registrations.get(providerId)!.configuration!.revision;
+  const query = { providerId, query: "commands", version: 1, configurationRevision };
+  await expect(handle("inspect", query)).rejects.toMatchObject({ code: "invalid" });
+  await expect(handle("inspect", { ...query, operationId })).rejects.toMatchObject({ code: "not_found" });
+  const gate = fixture.holdCredentials();
+  try {
+    await handle("start", { providerId, configurationRevision, operationId, callbacks: crypto.randomUUID(), runId: "bound-run",
+      lane: "foreground", cwd: fixture.data, sessionDir: join(fixture.data, "bound-session"), sessionId: null,
+      prompt: "fixture", systemPrompt: "fixture", resources: "configured", deadline: null });
+    await gate.started;
+    await expect(handle("inspect", { ...query, operationId })).rejects.toMatchObject({ code: "conflict" });
+  } finally { gate.release(); }
+  await started.promise;
+  await expect(handle("inspect", { ...query, operationId, providerId: codexId })).rejects.toMatchObject({ code: "conflict" });
+  await expect(handle("inspect", { ...query, operationId, args: { cwd: "/other" } })).rejects.toThrow();
+  expect(requests).toEqual([]);
+  expect(await handle("inspect", { ...query, operationId })).toEqual({ query: "commands", version: 1,
+    data: { commands: [{ name: "skill:review", source: "skill", description: "Review with [redacted]" }] } });
+  await handle("abort", { operationId });
+  await expect(handle("inspect", { ...query, operationId })).rejects.toMatchObject({ code: "conflict" });
+  expect(requests).toEqual(["GET"]);
+});
+
 test("[REMOTE-012] application routes inspections, uses public model pages and strips remote credentials", async () => {
   await using fixture = await createFixture((request, url) => {
     const path = "/remote/file with spaces.txt";
@@ -831,4 +884,60 @@ test("[KERNEL-192] Remote rejects unknown restricted capability and observes a l
   expect(await waitOutcome(child.operationId)).toEqual(outcome);
   expect(ordinaryStarts).toEqual(["parent"]);
   expect(restrictedStarts).toEqual(["accepted-loss"]);
+});
+
+
+test("[CHAT-086] [CHAT-087] [REMOTE-019] Remote binds workspace and Chat-only worktree calls to a capable Pi endpoint", async () => {
+  const base = "a".repeat(40), root = "/remote/project", path = "/remote/new-worktree";
+  let capable = true, inspected = 0, created = 0;
+  const input = { providerId, path: root, base, requestKey: "remote-worktree" };
+  const serve = async (request: Request, url: URL) => {
+    if (url.pathname === "/v1/health") {
+      expect(request.headers.get("Chrona-Workspace")).toBe("1");
+      return Response.json({ ...daemonHealth, ...(capable && { workspaceVersion: 1 }), drivers: [
+        { driver: "pi", label: "Pi", available: true, capabilities: remoteCapabilities, workspaceRoot: "/remote", directoryPolicy },
+        { driver: "codex", label: "Codex", available: true, capabilities: remoteCapabilities, workspaceRoot: "/remote", directoryPolicy },
+      ] });
+    }
+    if (url.pathname === "/v1/workspace") {
+      inspected++;
+      expect(await request.json()).toEqual({ action: "list", path: root });
+      return Response.json({ entries: [{ name: "file.txt", kind: "file" }], truncated: false });
+    }
+    if (url.pathname === "/v1/worktree") {
+      created++;
+      expect(await request.json()).toEqual(input);
+      return Response.json({ path, base });
+    }
+    return new Response(null, { status: 404 });
+  };
+  await using f = await createFixture(serve);
+  const current = { ...host, endpoint: f.endpoint };
+  await f.handle("save-host", current);
+  const inspection = { query: "workspace", version: 1, scope: "provider" };
+  const registered = f.registrations.get(providerId)!;
+  expect(registered.inspections).toContainEqual(inspection);
+  expect(f.registrations.get("remote-fixture-node-codex")?.inspections).not.toContainEqual(inspection);
+  const query = { providerId, query: "workspace", version: 1, configurationRevision: registered.configuration?.revision, args: { action: "list", path: root } };
+  expect(await f.handle("inspect", query)).toEqual({ query: "workspace", version: 1, data: { entries: [{ name: "file.txt", kind: "file" }], truncated: false } });
+  await expect(f.handle("inspect", { ...query, operationId: "other-run" })).rejects.toMatchObject({ code: "conflict" });
+  expect(inspected).toBe(1);
+  for (const caller of [undefined, { kind: "kernel" }, { kind: "owner", module: "chat" }, { kind: "module", module: "other" }]) {
+    await expect(f.handle("worktree", input, caller)).rejects.toMatchObject({ code: "forbidden" });
+  }
+  const chat = { kind: "module", module: "chat" };
+  await expect(f.handle("worktree", { ...input, providerId: "remote-fixture-node-codex" }, chat)).rejects.toMatchObject({ code: "not_found" });
+  expect(created).toBe(0);
+  expect(await f.handle("worktree", input, chat)).toEqual({ path, base });
+  await f.restart();
+  await expect(f.handle("worktree", { ...input, base: "b".repeat(40) }, chat)).rejects.toMatchObject({ code: "conflict" });
+  using replacement = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) { return serve(request, new URL(request.url)); } });
+  await f.handle("save-host", { ...host, endpoint: replacement.url.origin });
+  await expect(f.handle("worktree", input, chat)).rejects.toMatchObject({ code: "conflict" });
+  expect(created).toBe(1);
+  capable = false;
+  await f.handle("save-host", current);
+  expect(f.registrations.get(providerId)?.inspections).not.toContainEqual(inspection);
+  await expect(f.handle("worktree", input, chat)).rejects.toMatchObject({ code: "not_found" });
+  expect(created).toBe(1);
 });

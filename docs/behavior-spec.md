@@ -36,6 +36,9 @@
 | REMOTE-015 | 主机登记、操作连接、回调或远端释放出现失败 | 读取公开工具结果及运行日志 | 明确错误分类或未确认状态；相应记录包含组件、事件和失败原因 | 对账可随连接恢复继续；隐藏敏感值，不将失败描述推断为成功 | `Integration` `application.test.ts`（`[REMOTE-015]`，真实应用与 loopback 验证登记失败时继续处理其他主机、刷新恢复、回调与 HTTP 失败的结构化日志、凭据隐藏、原操作重连及释放失败保留终态） | `tested` |
 | REMOTE-016 | daemon 通过 `--codex` 配置 Codex CLI | Remote 同步主机并选择 `remote-<slug>-codex` | 分别登记 Pi 和 Codex；以独立的 Codex 线程提供模型分页、实时文本、续接、注入与中断，已有 Pi 操作沿原路由读取 | Codex daemon 宣告图片能力时传输内联图片；线程绑定 Chrona 会话，原生执行使用工作区可写沙箱且禁用交互授权，受限委派与 Chrona 工具不接入 | `Integration` `codex.test.ts`（`[REMOTE-016]`） | `tested` |
 | REMOTE-017 | 在 Linux x64/arm64 或 macOS 上准备原生 guardian | 构建 daemon | `daemon.js` 内嵌本机可用的 guardian，构建通过运行 Bun 验证本平台的停止范围。可用绝对路径 `CHRONA_PROCESS_HELPER` 指定制品，也可由原生 C 工具链构建 | 指定 helper 无法使用，或本机构建及默认预构建制品都无法提供可用的 guardian 时，构建报错且不写出新的 `daemon.js` | `Integration` `build.test.ts`（`[REMOTE-017]`，缺失、显式 helper、Linux 架构不匹配及 macOS 缺少组停止证明） | `tested` |
+| REMOTE-018 | 启用主机的 Pi daemon 宣告 `commandsVersion: 1` | 登记 Provider，按活动 operationId 调用 `inspect` 的 `commands` v1 | 仅为该 Pi Provider 登记 run scope，转发固定操作对应的命令目录 | 旧 daemon、Codex 和移除的主机不声明此能力；查询拒绝错误 Provider、未派发、停止中或已结束的操作 | `Integration` `application.test.ts`、`daemon.test.ts`（`[CHAT-080]`） | `tested` |
+| REMOTE-020 | Pi daemon 宣告模板预览 | 当前 operation 按名检查 template v1 | 读取已登记模板正文，不启动模型 | 结束后失效，旧 daemon 不宣告 | Integration restricted-runner.test.ts CHAT-088 | tested |
+| REMOTE-019 | 远端 Pi daemon 已协商 workspace v1 | 检查项目，或由 Chat 请求 detached 工作树 | 仅在支持该能力的远程 Pi 登记并接收请求，沿用 daemon 目录策略，创建直接返回 `{path,base}` | 旧 daemon、Codex、禁用或移除的主机不支持。同一请求键不能切换节点重放 | `Integration` `application.test.ts`、`daemon.test.ts`（`[CHAT-086]` / `[CHAT-087]`） | `tested` |
 
 ## 3. 模块级不变量与状态转换
 

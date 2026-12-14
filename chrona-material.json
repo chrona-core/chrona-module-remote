@@ -22,15 +22,15 @@
   "artifacts": [
     {
       "path": "daemon.js",
-      "sha256": "06bad58951336dfea3e073f1915abba4d0c8d194836067c1d6936662b9b0f1ea"
+      "sha256": "3c3b6e3e2414e0d4747fe88d44620203a63e2fbaeca217b76e9db39ab7eb43ee"
     },
     {
       "path": "material-test.js",
-      "sha256": "bca16a5ef33f309da057238e2e991fcf801c2902078fd46ffc19bf8dfd72855b"
+      "sha256": "6e1a4ce7d89137e3268586cdde1a2784d181754e7a034203f974b539963a806b"
     },
     {
       "path": "runtime.js",
-      "sha256": "b4397dbe916645102df665539456f81040c3aa8345a47a9d74d70abfeefbaf3e"
+      "sha256": "cb248077d555ae0b52c80ef09b4a9ca61897d923a412e70fcd13c28403e7aecc"
     },
     {
       "path": "THIRD-PARTY-NOTICES.txt",

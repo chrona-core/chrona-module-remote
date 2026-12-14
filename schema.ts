@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { worktreeArgs, worktreeResult } from "@chrona-org/provider-kit/transport/workspace";
 import { agentInspectOutput, providerInspectInput, runtimeHealthSchema, runtimeStartSchema, runtimeTranscriptManifestSchema, runtimeTranscriptSchema } from "@chrona-org/provider-kit/contracts";
 import { operationId, remoteStatus } from "@chrona-org/provider-kit/transport/remote-protocol";
 import { hostInput, hostView, slug } from "./hosts-config";
@@ -28,6 +29,8 @@ export const endpoints = {
   health: { input: routed, output: runtimeHealthSchema, readOnly: true },
   start: { input: startInput, output: operation },
   inspect: { input: inspectInput, output: agentInspectOutput, readOnly: true },
+  worktree: { input: worktreeArgs, output: worktreeResult, visibility: "modules", agentTool: false, agentCallable: false, idempotent: true,
+    description: "Create a detached worktree at the confirmed HEAD on the selected Pi node. Chat only." },
   status: { input: operation, output: remoteStatus, readOnly: true },
   abort: { input: operation, output: z.strictObject({ requested: z.literal(true) }) },
   inject: { input: inject, output: z.strictObject({ accepted: z.literal(true) }) },

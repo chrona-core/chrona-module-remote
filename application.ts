@@ -12,6 +12,7 @@ import {
 import { directoryArgs, driverLabels, fileReadArgs, operationId as operationIdSchema, restrictedRun, type RemoteDriver } from "@chrona-org/provider-kit/transport/remote-protocol";
 import { attachPiSubagents } from "@chrona-org/provider-kit/drivers/pi/adapter/subagent-transcript";
 import { createPreviewBridge } from "@chrona-org/provider-kit/transport/preview-bridge";
+import { requireChatWorktreeCaller, workspaceArgs, type WorktreeArgs } from "@chrona-org/provider-kit/transport/workspace";
 import { openHosts, providerId, revision, secretName, type Host } from "./hosts-config";
 import { endpoints, inject, inspectInput, settingsInput, startInput, transcriptInput } from "./schema";
 
@@ -38,14 +39,18 @@ const wait = (delay: number, signal: AbortSignal) => new Promise<void>(resolve =
 const acceptsImages = (health: RemoteHealth | null, id: RemoteDriver) =>
   health?.drivers?.some(driver => driver.driver === id && driver.available && driver.capabilities.images) === true;
 
-function declaration(host: Host, driver: RemoteDriver, images: boolean): AgentProviderRegistration {
+function declaration(host: Host, driver: RemoteDriver, images: boolean, health?: RemoteHealth | null): AgentProviderRegistration {
   const label = driverLabels[driver];
   return { id: providerId(host, driver), name: `${host.name.slice(0, 97 - label.length)} · ${label}`, protocolVersion: 1,
     capabilities: { conversation: true, completion: false, native: false, images, interactions: false, resume: true,
       liveTranscript: true, incrementalOutput: true, ...(driver === "pi" && { restrictedDelegation: true }), remote: true },
     endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", ...(host.removed ? {} : { inspect: "inspect" }) },
     inspections: host.removed ? undefined : [...["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider" as const, version: 1 })),
-      { query: "preview", scope: "provider", version: 2 }], configuration: { tool: "settings", revision: revision(host) },
+      { query: "preview", scope: "provider", version: 2 },
+      ...(health?.templateVersion === 1 ? [{ query: 'template', scope: 'run' as const, version: 1 }] : []),
+      ...(health?.commandsVersion === 1 ? [{ query: "commands", scope: "run" as const, version: 1 }] : []),
+      ...(health?.workspaceVersion === 1 ? [{ query: "workspace", scope: "provider" as const, version: 1 }] : [])],
+    configuration: { tool: "settings", revision: revision(host) },
   };
 }
 
@@ -55,6 +60,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   const db = new Database(join(data, "operations.sqlite"), { create: true, strict: true });
   db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 3000;" +
     "CREATE TABLE IF NOT EXISTS runs (operationId TEXT PRIMARY KEY, slug TEXT NOT NULL, endpoint TEXT NOT NULL, directory TEXT NOT NULL, digest TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, dispatched INTEGER NOT NULL DEFAULT 0, restricted INTEGER NOT NULL DEFAULT 0, stopping INTEGER NOT NULL DEFAULT 0, outcome TEXT);" +
+    "CREATE TABLE IF NOT EXISTS worktree_requests (id TEXT PRIMARY KEY, digest TEXT NOT NULL);" +
     "CREATE TABLE IF NOT EXISTS pending_tools (operationId TEXT NOT NULL, callId TEXT NOT NULL, event TEXT NOT NULL, result TEXT, PRIMARY KEY(operationId, callId));");
   const columns = db.query<{ name: string }, []>("PRAGMA table_info(runs)").all();
   // Older unsettled rows may already have been delivered.
@@ -98,7 +104,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   async function sync(changed?: Host) {
     const providers = await Promise.all(hosts.list().map(async host => {
       const health = host.enabled && !host.removed ? await client(host).then(({ remote }) => remote.health()).catch(() => null) : null;
-      const registrations = [declaration(host, "pi", acceptsImages(health, "pi"))];
+      const registrations = [declaration(host, "pi", acceptsImages(health, "pi"), health)];
       if (health?.drivers?.some(driver => driver.driver === "codex")) hosts.rememberCodex(host.slug);
       if (hosts.hasCodex(host.slug)) registrations.push(declaration(host, "codex", acceptsImages(health, "codex")));
       return registrations;
@@ -126,7 +132,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     if (!host || host.removed || !host.enabled && !checkDisabled) return unavailable("Remote host is disabled or removed", driver);
     try {
       const { remote, token } = await client(host, driver);
-      const { hostname: _host, platform: _os, workspaceRoot: _root, drivers, beforeAgentStart: _hook, ...result } = await remote.health();
+      const { hostname: _host, platform: _os, workspaceRoot: _root, drivers, beforeAgentStart: _hook, templateVersion: _template, commandsVersion: _commands, workspaceVersion: _workspace, ...result } = await remote.health();
       if (drivers && !drivers.some(entry => entry.driver === driver && entry.available)) {
         return unavailable(result.error ?? `${driverLabels[driver]} is unavailable on the remote host`, driver);
       }
@@ -421,12 +427,35 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     });
   }
   async function inspect(input: z.infer<typeof inspectInput>) {
+    if ((input.query === 'commands' || input.query === 'template') && input.version === 1 && input.operationId) {
+      const template = input.query === 'template' ? z.strictObject({ name: z.string().min(1).max(128) }).parse(input.args) : undefined;
+      if (!template) z.strictObject({}).parse(input.args);
+      const row = operation(input.operationId);
+      const activePi = (row: Operation) => row.driver === "pi" && providerId(row) === input.providerId && row.dispatched && !row.stopping && !row.outcome;
+      if (!activePi(row)) throw new ProviderError("conflict", "Remote Pi command directory is unavailable for this operation");
+      const { remote } = await client(row);
+      const data = template ? await remote.template(row.operationId, template.name) : await remote.commands(row.operationId);
+      if (stopping.signal.aborted || !activePi(operation(row.operationId))) {
+        throw new ProviderError("conflict", "Remote Pi command directory is unavailable for this operation");
+      }
+      return { query: input.query, version: input.version, data };
+    }
     const driver = driverFor(input.providerId);
     const host = findHost(input.providerId);
     if (input.version !== 1 && !(input.query === "preview" && input.version === 2) ||
         input.operationId || !host?.enabled || host.removed || revision(host) !== input.configurationRevision ||
         driver === "codex" && !hosts.hasCodex(host.slug)) {
       throw new ProviderError("conflict", "Remote provider configuration changed or is unavailable");
+    }
+    if (input.query === "workspace" && driver === "pi") {
+      const args = workspaceArgs.parse(input.args);
+      const { remote } = await client(host);
+      const data = await remote.workspace(args);
+      const current = findHost(input.providerId);
+      if (!current?.enabled || current.removed || revision(current) !== input.configurationRevision) {
+        throw new ProviderError("conflict", "Remote provider configuration changed");
+      }
+      return { query: input.query, version: 1, data };
     }
     if (input.query === "environment") {
       z.strictObject({}).parse(input.args);
@@ -463,6 +492,23 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       error => log("models_unavailable", error),
     );
     return { query: "models", version: 1, data };
+  }
+  async function worktree(input: WorktreeArgs) {
+    const host = findHost(input.providerId);
+    if (driverFor(input.providerId) !== "pi" || !host?.enabled || host.removed) throw new ProviderError("not_found", "Remote Pi provider is unavailable");
+    const { remote } = await client(host);
+    if ((await remote.health()).workspaceVersion !== 1) throw new ProviderError("not_found", "Remote Pi workspace is unavailable");
+    const current = findHost(input.providerId);
+    if (stopping.signal.aborted || !current?.enabled || current.removed || current.endpoint !== host.endpoint) {
+      throw new ProviderError("conflict", "Remote Pi node changed");
+    }
+    // A retry must not dispatch the same intent to a replacement endpoint.
+    const key = digestOf([input.providerId, input.requestKey]);
+    const digest = digestOf({ ...input, base: input.base.toLowerCase(), endpoint: host.endpoint });
+    db.query("INSERT OR IGNORE INTO worktree_requests (id, digest) VALUES (?, ?)").run(key, digest);
+    const receipt = db.query<{ digest: string }, [string]>("SELECT digest FROM worktree_requests WHERE id = ?").get(key);
+    if (receipt?.digest !== digest) throw new ProviderError("conflict", "Worktree request key was used with different arguments or another node");
+    return remote.worktree(input);
   }
   function transcript(input: z.infer<typeof transcriptInput>) {
     const store = openTranscriptStore(input.sessionDir);
@@ -525,7 +571,11 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     resume() { for (const row of open.all()) follow(row.operationId); },
     async refresh() { if (registrationDirty) await change(() => sync()); },
     async stop() { previews.stop(); stopping.abort(); await Promise.all([...following.values(), ...executingTools.values()]); db.close(); },
-    async handle(name: keyof typeof endpoints, raw: unknown) {
+    async handle(name: keyof typeof endpoints, raw: unknown, caller?: { kind?: string; module?: string }) {
+      if (name === "worktree") {
+        requireChatWorktreeCaller(caller);
+        return worktree(endpoints.worktree.input.parse(raw));
+      }
       const schema = endpoints[name];
       if (!schema) throw new ProviderError("not_found", "Remote provider tool not found");
       const input = schema.input.parse(raw);

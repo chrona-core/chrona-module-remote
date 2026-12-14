@@ -321,6 +321,56 @@
       "policy": "allow"
     },
     {
+      "name": "worktree",
+      "description": "Create a detached worktree at the confirmed HEAD on the selected Pi node. Chat only.",
+      "output": {
+        "type": "object",
+        "required": [
+          "path",
+          "base"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "providerId": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "requestKey": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "providerId",
+          "path",
+          "base",
+          "requestKey"
+        ]
+      },
+      "agentTool": false,
+      "agentCallable": false,
+      "visibility": [
+        "modules"
+      ],
+      "idempotent": true,
+      "policy": "allow"
+    },
+    {
       "name": "status",
       "description": "status",
       "output": {
