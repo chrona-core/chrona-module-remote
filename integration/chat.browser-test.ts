@@ -19,7 +19,7 @@ async function expectNoHorizontalOverflow(page: Page) {
   }
 }
 
-test("registered Chat uses a remote project and preserves the draft through provider reconnect", async ({ page, context }) => {
+test("[REMOTE-004] [REMOTE-012] registered Chat uses a remote project and preserves the draft through provider reconnect", async ({ page, context }) => {
   await context.route(/^https?:\/\//, route => {
     const url = new URL(route.request().url());
     return url.protocol === "http:" && url.hostname === "127.0.0.1" ? route.continue() : route.abort("blockedbyclient");
@@ -80,7 +80,7 @@ test("registered Chat uses a remote project and preserves the draft through prov
       await expect(host(slug)).toContainText(endpoint);
     }
     await host("online").getByRole("button", { name: "Test connection", exact: true }).click();
-    await expect(main.getByRole("status")).toContainText("连接成功");
+    await expect(main.getByRole("status").filter({ hasText: "连接成功" })).toBeVisible();
     await host("online").getByRole("button", { name: "Edit", exact: true }).click();
     await expect(slugInput).toBeDisabled();
     await hostNameInput.fill("fixture-online");
@@ -99,9 +99,9 @@ test("registered Chat uses a remote project and preserves the draft through prov
     await page.goto(new URL("/p/chat/main", server.url).href);
     const model = page.locator(".chat-model-button");
     await model.click();
-    const availableModel = page.locator('[role="option"]:not([aria-disabled="true"])').first();
+    const availableModel = dialog.getByRole("button", { name: /Fixture model Default Reasoning/ });
     await expect(availableModel).toBeVisible();
-    await expect(page.locator(".ui-picker-group-label").filter({ hasText: /^offline\b/ })).toContainText("Offline");
+    await expect(dialog.getByRole("button", { name: /offline · Pi · Offline/ })).toBeVisible();
     await expectNoHorizontalOverflow(page);
     await availableModel.click();
     await expect(model).toContainText("Fixture");
@@ -115,13 +115,14 @@ test("registered Chat uses a remote project and preserves the draft through prov
     await dialog.getByRole("button", { name: `Select “${basename(projectPath)}”`, exact: true }).click();
     await expect(dialog).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Choose working directory", exact: true })).toContainText(basename(projectPath));
-    const composer = page.locator("textarea");
+    const composer = page.locator(".chat-composer textarea");
     const send = page.getByRole("button", { name: "Send", exact: true });
     await composer.fill("browser remote project");
     await send.click();
     const workspace = page.locator(".chat-header .chat-workspace");
-    const saveProject = workspace.getByRole("button", { name: "Save as project", exact: true });
-    await expect(workspace.getByText("Save as project", { exact: true })).toBeAttached();
+    const actions = page.getByRole("button", { name: "Conversation actions", exact: true });
+    const saveProject = page.getByRole("menuitem", { name: "Save as project", exact: true });
+    await expect(workspace).toContainText(basename(projectPath));
     const admitted = await until(() => ports.db.run.findFirst({ where: { prompt: { startsWith: "browser remote project" } }, include: { agentProvider: true } }), run => !!run);
     expect(admitted?.cwd).not.toBe(projectPath);
     expect(admitted?.agentProvider?.providerOptions).toMatchObject({ remoteCwd: projectPath });
@@ -139,16 +140,16 @@ test("registered Chat uses a remote project and preserves the draft through prov
     const reply = page.getByText("project reply", { exact: true });
     await page.reload();
     await expect(reply).toBeVisible();
-    await test.step.skip("Chat hides Save as project below 768 px", async () => {
-      await page.setViewportSize(viewports[2]);
-      await expect(saveProject).toBeVisible();
-    });
-    await page.setViewportSize(viewports[0]);
+    await page.setViewportSize(viewports[2]);
+    await actions.click();
+    await expect(saveProject).toBeVisible();
     await saveProject.click();
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
     await expect(dialog).toHaveCount(0);
-    await expect(workspace.locator("button")).toHaveCount(0);
-    await page.setViewportSize(viewports[2]);
+    await actions.click();
+    await expect(page.getByRole('menuitem', { name: 'Conversation settings' })).toBeVisible();
+    await expect(saveProject).toHaveCount(0);
+    await page.keyboard.press('Escape');
     fixture.setOnline(false);
     await page.reload();
     const offline = page.getByText("is offline", { exact: false });
