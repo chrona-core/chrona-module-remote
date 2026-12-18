@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { moduleManifestSchema } from "@chrona-org/provider-kit/contracts";
+import { moduleManifestSchema } from "../Chrona/packages/contracts/src/steward";
 import { installTestModuleVersion } from "../Chrona/packages/kernel/src/__testing__/module-release-test-fixture";
 import { callSync, kernelOrigin } from "../Chrona/packages/kernel/src/modules/module-calls";
 import { createRuns, liveRuns } from "../Chrona/packages/kernel/src/execution/runs";
@@ -19,7 +19,7 @@ test("Chat through the built remote module supports multiple hosts, confirmation
     const chat = await db.module.create({ data: { workspaceId, name: "chat", status: "active", activeHash: "fixture" } });
     const chatManifest = moduleManifestSchema.parse(await Bun.file(join(import.meta.dir, "../chrona-module-chat/module.json")).json());
     const mind = await db.module.create({ data: { workspaceId, name: "mind", status: "active", activeHash: "fixture" } });
-    await installTestModuleVersion(ports, mind, moduleManifestSchema.parse({ name: mind.name, entry: "index.ts", keepAlive: true,
+    await installTestModuleVersion(ports, mind, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: mind.name, entry: "index.ts", keepAlive: true,
       beforeAgentStart: { tool: "before-agent-start", scope: "conversation" }, tools: [{ name: "before-agent-start", description: "Fixture hook",
         readOnly: true, visibility: ["kernel"], parameters: { type: "object", properties: { conversationId: { type: "string" }, messageId: { type: "string" },
           runId: { type: "string" }, sourceModuleId: { type: "string" }, text: { type: "string" }, epoch: { type: "string" }, scopeRevision: { type: "integer" } } }, output: {} }] }),
@@ -27,7 +27,7 @@ test("Chat through the built remote module supports multiple hosts, confirmation
     const chatHash = await installTestModuleVersion(ports, chat, chatManifest, "chat-hook-scope",
       `import { on } from "chrona"; on("tool", () => ({ result: { contextModuleId: ${JSON.stringify(mind.id)}, epoch: "fixture", scopeRevision: 1 } }));`);
     const echo = await db.module.create({ data: { workspaceId, name: "remote-echo", status: "active", activeHash: "fixture" } });
-    await installTestModuleVersion(ports, echo, moduleManifestSchema.parse({ name: echo.name, entry: "index.ts", keepAlive: true,
+    await installTestModuleVersion(ports, echo, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: echo.name, entry: "index.ts", keepAlive: true,
       tools: [{ name: "say", description: "Echo a test value", policy: "ask", visibility: ["modules"], parameters: { type: "object", properties: { value: { type: "string" }, token: { type: "string" } }, required: ["value", "token"] }, output: {} }] }), "echo",
     `import { on, ModelError } from "chrona"; on("tool", event => { if (event.args.token === "bad") throw new ModelError("invalid", "validation error: invalid token cursor"); return { result: { value: event.args.token === "page-2" ? "pong" : "invalid cursor" } }; });`);
     const origin = { ...kernelOrigin(workspaceId), caller: { kind: "module" as const, moduleId: chat.id, module: "chat", hash: chatHash } };

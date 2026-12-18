@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { moduleManifestSchema } from "@chrona-org/provider-kit/contracts";
+import { moduleManifestSchema } from "../../Chrona/packages/contracts/src/steward";
 import { createScriptSandbox } from "../../Chrona/packages/host/src/runtime/script-sandbox";
 import { createModulePackages } from "../../Chrona/packages/host/src/packages/module-packages";
 import { testDb } from "../../Chrona/packages/kernel/src/__testing__/test-db";

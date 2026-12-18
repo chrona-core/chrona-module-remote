@@ -1,10 +1,19 @@
 {
+  "manifestVersion": 1,
+  "version": "0.1.0",
+  "provides": {
+    "provider": "1.0.0"
+  },
+  "requires": {
+    "kernel.agent": "^1.0.0"
+  },
   "name": "remote",
   "description": "Remote Pi and Codex providers for Chrona Chat",
   "entry": "index.ts",
   "tools": [
     {
       "name": "health",
+      "contract": "provider",
       "description": "health",
       "output": {
         "type": "object",
@@ -61,6 +70,7 @@
     },
     {
       "name": "start",
+      "contract": "provider",
       "description": "start",
       "output": {
         "type": "object",
@@ -260,6 +270,7 @@
     },
     {
       "name": "inspect",
+      "contract": "provider",
       "description": "inspect",
       "output": {
         "type": "object",
@@ -322,6 +333,7 @@
     },
     {
       "name": "worktree",
+      "contract": "provider",
       "description": "Create a detached worktree at the confirmed HEAD on the selected Pi node. Chat only.",
       "output": {
         "type": "object",
@@ -372,6 +384,7 @@
     },
     {
       "name": "status",
+      "contract": "provider",
       "description": "status",
       "output": {
         "type": "object",
@@ -456,6 +469,7 @@
     },
     {
       "name": "abort",
+      "contract": "provider",
       "description": "abort",
       "output": {
         "type": "object",
@@ -489,6 +503,7 @@
     },
     {
       "name": "inject",
+      "contract": "provider",
       "description": "inject",
       "output": {
         "type": "object",
@@ -526,6 +541,7 @@
     },
     {
       "name": "release",
+      "contract": "provider",
       "description": "release",
       "output": {
         "type": "object",
@@ -559,6 +575,7 @@
     },
     {
       "name": "transcript",
+      "contract": "provider",
       "description": "transcript",
       "output": {
         "anyOf": [

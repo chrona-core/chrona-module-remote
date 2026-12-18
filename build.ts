@@ -110,11 +110,14 @@ export async function buildModule(output: string) {
     const sha256 = createHash('sha256').update(await readFile(join(outdir, 'daemon.js'))).digest('hex');
     await writeFile(join(outdir, 'daemon-release.json'), JSON.stringify({ sha256, platform: process.platform, arch: process.arch }) + '\n');
   }
-  const manifest = providerManifest({ name: "remote", description: "Remote Pi and Codex providers for Chrona Chat", entry: "index.ts", tests: ["test-entry.ts"],
+  const base = providerManifest({ name: "remote", description: "Remote Pi and Codex providers for Chrona Chat", entry: "index.ts", tests: ["test-entry.ts"],
     keepAlive: true, activated: true, uses: ["agent.register", "runtime-callback.event", "runtime-callback.before-agent-start", "tool-delegation.invoke", "secrets.get"],
     effects: ["network"], data: { schema: 1 }, secrets: ["remote_provider_tokens"] }, {
     ...endpoints, transcript: { ...endpoints.transcript, output: transcriptManifestOutput },
   });
+  const manifest = { manifestVersion: 1, version: "0.1.0", provides: { provider: "1.0.0" }, requires: { "kernel.agent": "^1.0.0" },
+    ...base, tools: base.tools.map(tool => tool.visibility.includes("kernel") || tool.visibility.includes("modules")
+      ? { ...tool, contract: "provider" } : tool) };
   if (!process.env.CHRONA_BUILD_SOURCE_COMMIT) {
     await writeFile(join(outdir, "module.json"), JSON.stringify(manifest, null, 2) + "\n");
   }
