@@ -95,6 +95,7 @@ export default pi => {
   const revisions = new Map<string, string>();
   const delegated: unknown[] = [];
   async function call(target: string, args: Record<string, unknown>) {
+    if (target === "agent.prune") return {};
     if (target === "agent.register") {
       const registration = agentProviderRegisterInput.parse(args);
       revisions.set(registration.id, registration.configuration!.revision!);

@@ -12,6 +12,7 @@ legacy.query("INSERT INTO runs (operationId, slug, endpoint, directory, digest) 
 legacy.close();
 const registrations: unknown[] = [];
 const app = createRemoteApplication(data, async (target, args) => {
+  if (target === "agent.prune") return {};
   if (target === "agent.register") { registrations.push(args); return {}; }
   if (target === "secrets.get") return { value: {} };
   throw new Error(`Unexpected test call to ${target}`);

@@ -45,8 +45,8 @@ function declaration(host: Host, driver: RemoteDriver, images: boolean, health?:
   return { id: providerId(host, driver), name: `${host.name.slice(0, 97 - label.length)} · ${label}`, protocolVersion: 1,
     capabilities: { conversation: true, completion: false, native: false, images, interactions: false, resume: true,
       liveTranscript: true, incrementalOutput: true, ...(driver === "pi" && { restrictedDelegation: true }), remote: true },
-    endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", ...(host.removed ? {} : { inspect: "inspect" }) },
-    inspections: host.removed ? undefined : [...["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider" as const, version: 1 })),
+    endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", inspect: "inspect" },
+    inspections: [...["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider" as const, version: 1 })),
       { query: "preview", scope: "provider", version: 2 },
       ...(health?.templateVersion === 1 ? [{ query: 'template', scope: 'run' as const, version: 1 }] : []),
       ...(health?.commandsVersion === 1 ? [{ query: "commands", scope: "run" as const, version: 1 }] : []),
@@ -105,14 +105,18 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     return pending;
   }
   async function sync(changed?: Host, verified?: Awaited<ReturnType<ReturnType<typeof createRemoteClient>['health']>>) {
-    const providers = await Promise.all(hosts.list().map(async host => {
-      const health = verified && host.slug === changed?.slug ? verified : host.enabled && !host.removed ? await client(host).then(({ remote }) => remote.health()).catch(() => null) : null;
+    const providers = await Promise.all(hosts.list().filter(host => !host.removed).map(async host => {
+      const health = verified && host.slug === changed?.slug ? verified : host.enabled ? await client(host).then(({ remote }) => remote.health()).catch(() => null) : null;
       const registrations = [declaration(host, "pi", acceptsImages(health, "pi"), health)];
       if (health?.drivers?.some(driver => driver.driver === "codex")) hosts.rememberCodex(host.slug);
       if (hosts.hasCodex(host.slug)) registrations.push(declaration(host, "codex", acceptsImages(health, "codex")));
       return registrations;
     }));
-    const failures = await syncProviders(providers.flat(), args => call("agent.register", args));
+    const configured = providers.flat();
+    const failures = await syncProviders(configured, args => call("agent.register", args));
+    // Keep the full configuration, including offline drivers and failed registrations.
+    registrationDirty = true;
+    await call("agent.prune", { keep: configured.map(entry => entry.id) });
     registrationDirty = failures.some(({ error }) => !(error && typeof error === "object" && "code" in error && error.code === "conflict"));
     for (const { error } of failures) log("host_registration_failed", error, "Local Chrona could not register the provider");
     if (changed && failures.some(({ id }) => id === providerId(changed) || id === providerId(changed, "codex"))) throw new ProviderError("conflict", "Host was saved locally but its provider registration failed");

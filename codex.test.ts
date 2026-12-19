@@ -95,6 +95,7 @@ test.skipIf(process.platform === "win32")("[REMOTE-016] registers both drivers a
   cleanup.defer(() => { server.stop(true); });
   const registrations = new Map<string, AgentProviderRegistration>(), events: RuntimeEvent[] = [];
   const createApp = () => createRemoteApplication(join(data, "app"), async (target, args) => {
+    if (target === "agent.prune") return {};
     if (target === "agent.register") {
       const registration = agentProviderRegisterInput.parse(args);
       registrations.set(registration.id, registration);

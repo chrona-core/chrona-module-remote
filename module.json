@@ -5,7 +5,7 @@
     "provider": "1.0.0"
   },
   "requires": {
-    "kernel.agent": "^1.0.0"
+    "kernel.agent": "^1.1.0"
   },
   "name": "remote",
   "description": "Remote Pi and Codex providers for Chrona Chat",
@@ -1502,6 +1502,7 @@
   "content": false,
   "uses": [
     "agent.register",
+    "agent.prune",
     "runtime-callback.event",
     "runtime-callback.before-agent-start",
     "tool-delegation.invoke",

@@ -38,11 +38,11 @@
     },
     {
       "path": "material-test.js",
-      "sha256": "ecf7cac769713c40cbcd04f63b5e37cc37393d7499ae69dac361f68b703cfd3f"
+      "sha256": "d518ba9c895dcf23a1edbe88b6ae3e70bedb8e7c3b48d6b25bb3256896f52a7b"
     },
     {
       "path": "runtime.js",
-      "sha256": "bc1e30788437fc79a3587e9d3b0546462a3efe08fff7bb6440f9d1843b40e4e9"
+      "sha256": "4ea3079bcb08b7ccc01f9746a750411264002c6b1ea2a4ed7a98fe2c4366e2a5"
     },
     {
       "path": "THIRD-PARTY-NOTICES.txt",

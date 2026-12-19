@@ -34,6 +34,11 @@ async function createFixture(serve: (request: Request, url: URL) => Response | P
   let credentialGate: { started: PromiseWithResolvers<void>; proceed: PromiseWithResolvers<void> } | undefined;
   const notifications: unknown[] = [];
   const openApplication = () => createRemoteApplication(data, async (target, args) => {
+    if (target === "agent.prune") {
+      const keep = new Set(args.keep as string[]);
+      for (const id of registrations.keys()) if (!keep.has(id)) registrations.delete(id);
+      return {};
+    }
     if (target === "agent.register") {
       const registration = agentProviderRegisterInput.parse(args);
       onRegister?.(registration);
@@ -112,7 +117,9 @@ test("[REMOTE-024] [REMOTE-001] [REMOTE-002] [REMOTE-004] application settings s
   });
   expect(original.configuration?.revision).toMatch(/^[0-9a-f]{64}$/);
   registrations.clear();
+  registrations.set('remote-fixture-node', { ...original, id: 'remote-fixture-node' });
   await fixture.activate();
+  expect(registrations.has('remote-fixture-node')).toBe(false);
   expect(registrations.get(providerId)).toEqual(original);
   const probe = { action: "item-action", collection: "hosts", itemKey: host.slug, actionId: "test" };
   expect(await handle("settings", probe)).toEqual({ ok: true, message: expect.stringMatching(/^连接成功（\d+ ms）.*默认 fixture\/a.*Pi 1\.10\.0.*受限委派不可用（绑定 1\.8\.0）.*SSH Agent 未配置.*未找到 ffmpeg$/) });
@@ -130,14 +137,12 @@ test("[REMOTE-024] [REMOTE-001] [REMOTE-002] [REMOTE-004] application settings s
 
   const settings = await handle("settings", { action: "delete-item", collection: "hosts", itemKey: host.slug });
   expect(settings).toMatchObject({ values: { hosts: [{ slug: disabled.slug }, { slug: noCredential.slug }] } });
-  const removed = registrations.get(providerId)!;
-  expect(removed.capabilities).toEqual(original.capabilities);
-  expect(removed.inspections).toBeUndefined();
-  expect(removed.endpoints.inspect).toBeUndefined();
-  expect(removed.configuration?.revision).not.toBe(original.configuration?.revision);
+  expect(registrations.has(providerId)).toBe(false);
+  expect(registrations.has('remote-disabled-pi')).toBe(true);
+  expect(registrations.has('remote-no-credential-pi')).toBe(true);
   expect(await handle("health", { providerId })).toEqual(disabledHealth);
   expect(await handle("test-host", { slug: host.slug })).toEqual(disabledHealth);
-  await expect(handle("inspect", { providerId, query: "models", version: 1, configurationRevision: removed.configuration?.revision }))
+  await expect(handle("inspect", { providerId, query: "models", version: 1, configurationRevision: original.configuration?.revision }))
     .rejects.toMatchObject({ code: "conflict" });
   expect(requests).toHaveLength(callsBeforeHealth);
   expect(await handle("save-host", { ...node, name: "Restored" })).toMatchObject({ ...node, name: "Restored" });

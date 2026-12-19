@@ -153,6 +153,7 @@ test('[REMOTE-023] real launcher switches, registers and reopens admission throu
   const reader = proc.stdout.getReader();
   let registered = 0;
   const app = createRemoteApplication(join(f.root, 'app'), async name => {
+    if (name === 'agent.prune') return {};
     if (name === 'agent.register') { registered++; return {}; }
     if (name === 'secrets.get') return { value: { test: token } };
     throw Error('Unexpected call');
