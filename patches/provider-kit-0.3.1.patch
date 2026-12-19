@@ -88,15 +88,18 @@ index 355d2bc..aea9bbf 100644
 +    cwd: cwd ?? (existsSync(config.agentDir) ? config.agentDir : homedir()), env: piEnvironment(config), timeoutMs: 8000, helperPath: options.processHelper });
    let bytes = 0;
 diff --git a/src/drivers/pi/adapter/pi-provider.ts b/src/drivers/pi/adapter/pi-provider.ts
-index cdd75dd..fa1d081 100644
+index cdd75dd..59e013f 100644
 --- a/src/drivers/pi/adapter/pi-provider.ts
 +++ b/src/drivers/pi/adapter/pi-provider.ts
-@@ -16,3 +16,3 @@ import { supportsLivePiTools } from "./pi-resources";
+@@ -15,5 +15,5 @@ import { launchPiProcess, type PiProcess } from "./pi-process";
+ import { supportsLivePiTools } from "./pi-resources";
  import { formatDeferredToolPrompt } from "../../../shell/tool-discovery";
 -import { inspectPiLaunch, piArguments, piEnvironment, piLaunchConfig, profileOverlaps, type PiLaunchConfig, type PiProviderOptions } from "./pi-launch";
 +import { inspectPiLaunch, piArguments, piEnvironment, piLaunchConfig, piRevision, profileOverlaps, type PiLaunchConfig, type PiProviderOptions } from "./pi-launch";
  export type { PiProviderOptions } from "./pi-launch";
-@@ -44,2 +44,22 @@ const object = (value: unknown): RecordValue => value !== null && typeof value =
+
+@@ -43,4 +43,25 @@ function discard(session: Session) {
+ const object = (value: unknown): RecordValue => value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : {};
  const liveReplies = new Map<string, { owner: object; item: ProviderTranscriptItem }>();
 +type Tool = Extract<ProviderTranscriptItem, { kind: 'tool' }>;
 +const liveTools = new Map<string, { owner: object; calls: Map<number, { item: Tool; prefix: string }> }>();
@@ -105,13 +108,14 @@ index cdd75dd..fa1d081 100644
 +  return live ? [...live.calls.values()].flatMap(({ item }) => item.id === input.runId ? [item] : []) : [];
 +}
 +
-+// Never publish incomplete JSON. Expose only a command name or a bounded file path.
++// Only project a bounded first field. Stop code at strings, comments or sensitive names.
 +function preview(tool: string, prefix: string, secrets: string[]) {
-+  const field = tool === 'bash' ? 'command' : ['read', 'write', 'edit', 'ls', 'find', 'grep'].includes(tool) ? 'path' : null;
++  const field = tool === 'codemode' ? 'code' : tool === 'bash' ? 'command' : ['read', 'write', 'edit', 'ls', 'find', 'grep'].includes(tool) ? 'path' : null;
 +  if (!field) return '{}';
-+  const match = /^\s*\{\s*"(command|path)"\s*:\s*"([^"\\\r\n]*)/.exec(prefix);
++  const match = /^\s*\{\s*"(command|path|code)"\s*:\s*"([^"\\\r\n]*)/.exec(prefix);
 +  if (!match || match[1] !== field) return '{}';
-+  const value = field === 'command' ? match[2]!.match(/^[\w.-]+/)?.[0] : match[2];
++  const value = field === 'command' ? match[2]!.match(/^[\w.-]+/)?.[0]
++    : field === 'code' ? match[2]!.split(/['`/]|password|api[_-]?key|token|secret|bearer|sk-/i, 1)[0] : match[2];
 +  if (!value || secrets.some(secret => secret && value.includes(secret))) return '{}';
 +  for (const secret of secrets) {
 +    for (let n = Math.min(value.length, secret.length - 1); n > 0; n--) if (value.endsWith(secret.slice(0, n))) return '{}';
@@ -119,7 +123,9 @@ index cdd75dd..fa1d081 100644
 +  return JSON.stringify({ [field]: providerText(value, secrets, 256) });
 +}
 
-@@ -52,9 +72,19 @@ export async function readPiTranscript(input: { sessionDir: string; limit: numbe
+ export function readPiLiveReply(input: { sessionDir: string; runId?: string }) {
+@@ -51,11 +72,21 @@ export function readPiLiveReply(input: { sessionDir: string; runId?: string }) {
+ export async function readPiTranscript(input: { sessionDir: string; limit: number; runId?: string }) {
    const history = await piTranscript(input);
 -  const item = readPiLiveReply(input);
 -  if (!item) return history;
@@ -145,15 +151,21 @@ index cdd75dd..fa1d081 100644
 -  return [...history, item];
 +  return items;
  }
-@@ -165,2 +195,3 @@ class PiRun {
+
+@@ -164,4 +195,5 @@ class PiRun {
+     if (this.settled) return;
      this.settled = true;
 +    this.clearLiveTools();
      clearTimeout(this.subagentTimer);
-@@ -185,2 +216,3 @@ class PiRun {
+     this.clearLiveReply();
+@@ -184,4 +216,5 @@ class PiRun {
+     clearTimeout(this.subagentTimer);
      this.clearLiveReply();
 +    this.clearLiveTools();
      void this.toolChannel?.close();
-@@ -390,2 +422,32 @@ class PiRun {
+     clearTimeout(this.timer); clearTimeout(this.poll); clearTimeout(this.killTimer); clearTimeout(this.idle);
+@@ -389,4 +422,34 @@ class PiRun {
+     this.liveBlock = undefined;
    }
 +  private readonly calls = new Map<number, { item: Tool; prefix: string }>();
 +  private clearLiveTools() {
@@ -186,16 +198,25 @@ index cdd75dd..fa1d081 100644
 +    call.item = { ...call.item, args, argumentChars: (call.item.argumentChars ?? 0) + delta.length };
 +  }
    private updateLiveReply(event: RecordValue) {
-@@ -460,5 +522,17 @@ class PiRun {
+     const update = object(event.assistantMessageEvent);
+@@ -452,4 +515,8 @@ class PiRun {
+       return;
+     }
++    // Raw observers mirror the current fragment synchronously, including the last one before a pause.
++    const update = object(event.assistantMessageEvent);
++    const toolUpdate = event.type === 'message_update' && String(update.type).startsWith('toolcall_');
++    if (toolUpdate) this.updateLiveTool(update);
+     this.observe(event);
+     this.trackSubagents(event);
+@@ -459,7 +526,17 @@ class PiRun {
+       case "auto_retry_end": this.retryEnd(event); break;
        case "compaction_start": case "summarization_retry_scheduled": this.sessionSettled = false; this.epoch++; break;
 -      case "message_start": if (object(event.message).role === "assistant") this.clearLiveReply(); break;
 -      case "message_update": this.updateLiveReply(event); break;
 -      case "auto_retry_start": this.clearLiveReply(); this.retrying = true; this.sessionSettled = false; this.epoch++; break;
 +      case "message_start": if (object(event.message).role === "assistant") { this.clearLiveReply(); this.clearLiveTools(); } break;
 +      case "message_update": {
-+        const update = object(event.assistantMessageEvent);
-+        if (String(update.type).startsWith('toolcall_')) this.updateLiveTool(update);
-+        else this.updateLiveReply(event);
++        if (!toolUpdate) this.updateLiveReply(event);
 +        break;
 +      }
 +      case "tool_execution_start": case "tool_execution_end": {
@@ -207,16 +228,21 @@ index cdd75dd..fa1d081 100644
 +      }
 +      case "auto_retry_start": this.clearLiveTools(); this.clearLiveReply(); this.retrying = true; this.sessionSettled = false; this.epoch++; break;
        case "message_end": if (object(event.message).role === "assistant") this.clearLiveReply(); this.messageEnd(event.message); break;
-@@ -577,3 +651,3 @@ class PiRun {
+       case "agent_end": this.agentEnd(event); break;
+@@ -576,5 +653,5 @@ class PiRun {
+       const args = piArguments(config, { ...this.input, sessionId: "session" }, this.input.systemPrompt, browser);
        const liveTools = this.liveTools(config);
 -      const key = JSON.stringify([config.command, config.version, config.agentDir, config.options.configurationRevision,
 +      const key = JSON.stringify([piRevision(config, this.input.cwd), config.command, config.version, config.agentDir, config.options.configurationRevision,
          config.options.executionMode, browser, resolve(this.input.cwd), resolve(this.input.sessionDir), args, this.input.resources,
-@@ -682,3 +756,3 @@ class PiRun {
+         ...(liveTools ? [] : [Boolean(this.input.beforeAgentStart), this.toolDefinitions()])]);
+@@ -681,5 +758,5 @@ class PiRun {
+   }
    start(config: PiLaunchConfig) {
 -    this.secrets = [this.input.token, ...Object.entries(piEnvironment(config)).flatMap(([key, value]) => key.endsWith("API_KEY") && value ? [value] : [])];
 +    this.secrets = [this.input.token, ...Object.entries(piEnvironment(config)).flatMap(([key, value]) => (/API_KEY$|_PROXY$/i.test(key)) && value ? [value] : [])];
      const events = this.input.events;
+     if (events?.output) this.output = createOutput(events.output.bind(events), error =>
 diff --git a/src/drivers/pi/adapter/pi-transcript.ts b/src/drivers/pi/adapter/pi-transcript.ts
 index cdcc6e1..52303f9 100644
 --- a/src/drivers/pi/adapter/pi-transcript.ts

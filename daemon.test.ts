@@ -92,6 +92,16 @@ for await (const line of input) {
         streaming = false; emit({ type: 'agent_end' }); emit({ type: 'agent_settled' });
         return;
       }
+      if (c.message === 'code-preview') {
+        const update = (type, fields) => emit({ type: 'message_update', assistantMessageEvent: { type, contentIndex: 0, ...fields } });
+        update('toolcall_start', { id: 'code', toolName: 'codemode' });
+        update('toolcall_delta', { delta: '{"code":"const data = ' });
+        while (!existsSync('more-code')) await Bun.sleep(25);
+        update('toolcall_delta', { delta: "await tools.read('private-literal" });
+        while (!existsSync('finish-code')) await Bun.sleep(25);
+        streaming = false; emit({ type: 'agent_end' }); emit({ type: 'agent_settled' });
+        return;
+      }
       if (c.message === 'tool-progress') {
         const toolCallId = 'call_progress', toolName = 'subagent', args = { agent: 'reviewer', task: 'Inspect fixture' };
         emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', contentIndex: 0, id: toolCallId, toolName } });
@@ -211,7 +221,7 @@ test("[REMOTE-014] built daemon exposes an authenticated TLS listener and report
   }
 }, 15_000);
 
-test("[REMOTE-024] [CHAT-080] [CHAT-086] [CHAT-087] [REMOTE-019] [PKIT-027] [REMOTE-009] [REMOTE-011] bundled daemon binds Pi commands, streams events, resumes and reconciles stops", async () => {
+test("[REMOTE-006] [REMOTE-024] [CHAT-080] [CHAT-086] [CHAT-087] [REMOTE-019] [PKIT-027] [REMOTE-009] [REMOTE-011] bundled daemon binds Pi commands, streams events, resumes and reconciles stops", async () => {
   const darwin = process.platform === "darwin";
   const parked = darwin ? {} : { stopEvidence: "provider_idle" };
   const directory = await realpath(await mkdtemp(join(tmpdir(), "chrona-remote-daemon-test-")));
@@ -380,6 +390,16 @@ test("[REMOTE-024] [CHAT-080] [CHAT-086] [CHAT-087] [REMOTE-019] [PKIT-027] [REM
     expect((await events("turn-1")).filter(event => event.kind === "transcript_item")).toEqual([
       expect.objectContaining({ item: expect.objectContaining({ text: 'started "pong"' }) }),
     ]);
+    expect((await start('preview', { cwd: project, prompt: 'code-preview' }, true)).status).toBe(200);
+    const codePreview = (part: string) => until(async () => (await events('preview')).find(event =>
+      event.kind === 'live_tool' && event.draft?.toolPhase === 'generating' && event.draft.args.includes(part)));
+    await codePreview('const data');
+    await writeFile(join(project, 'more-code'), '');
+    const preview = await codePreview('await tools.read');
+    expect(JSON.stringify(preview)).not.toContain('private-literal');
+    expect((await status('preview')).outcome).toBeNull();
+    await writeFile(join(project, 'finish-code'), '');
+    await until(async () => (await status('preview')).outcome ?? undefined);
     expect((await start("turn-progress", { cwd: project, prompt: "tool-progress" }, true)).status).toBe(200);
     const live = await until(async () => (await events("turn-progress")).find(event => event.kind === "live_tool" && event.output === "Working"));
     expect(await events('turn-progress')).toContainEqual(expect.objectContaining({ kind: 'live_tool', callId: 'call_progress',

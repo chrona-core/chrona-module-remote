@@ -32,6 +32,7 @@ async function createFixture(serve: (request: Request, url: URL) => Response | P
   } });
   cleanup.defer(() => server.stop(true));
   let credentialGate: { started: PromiseWithResolvers<void>; proceed: PromiseWithResolvers<void> } | undefined;
+  const notifications: unknown[] = [];
   const openApplication = () => createRemoteApplication(data, async (target, args) => {
     if (target === "agent.register") {
       const registration = agentProviderRegisterInput.parse(args);
@@ -39,7 +40,7 @@ async function createFixture(serve: (request: Request, url: URL) => Response | P
       registrations.set(registration.id, registration);
       return {};
     }
-    if (target === "runtime-callback.event") return {};
+    if (target === "runtime-callback.event") { notifications.push(args); return {}; }
     if (target === "runtime-callback.before-agent-start" && onHook) return onHook(args);
     if (target === "tool-delegation.invoke" && onTool) return onTool(args);
     if (target === "secrets.get") {
@@ -58,7 +59,7 @@ async function createFixture(serve: (request: Request, url: URL) => Response | P
   cleanup.defer(() => app.stop());
   const resources = cleanup.move();
   return {
-    data, registrations, requests, endpoint: server.url.origin,
+    data, registrations, requests, notifications, endpoint: server.url.origin,
     stopDaemon: () => server.stop(true),
     activate: () => app.activate(), refresh: () => app.refresh(),
     async restart() { await app.stop(); app = openApplication(); app.resume(); },
@@ -405,6 +406,7 @@ test("[REMOTE-006] [REMOTE-010] [REMOTE-011] the original operation recovers a l
     expect(live).toEqual([{ ...firstItem, id: `${operation.operationId}:1` },
       expect.objectContaining({ id: operation.operationId, partial: true, text: "Streaming a response" }),
       expect.objectContaining({ kind: 'tool', callId: 'source-batch', partial: true, argumentChars: 146442, toolPhase: 'generating' })]);
+    expect(fixture.notifications).toContainEqual(expect.objectContaining({ event: { kind: 'progress', value: { phase: 'thinking', tool: 'tool_batch' } } }));
     expect(Array.isArray(live) && live[1]).not.toHaveProperty("messageId");
     expect(await handle("release", operation)).toEqual({ released: true });
     expect(fixture.requests).not.toContain(`${base}/release`);

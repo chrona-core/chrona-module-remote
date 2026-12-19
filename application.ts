@@ -348,6 +348,9 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
                 progress.delete(event.callId);
                 if (event.draft || event.output || event.subagents?.length) progress.set(event.callId, { ...previous, ...event });
                 if (progress.size > 32) progress.delete(progress.keys().next().value!);
+                if (event.draft?.toolPhase === 'generating' && !previous?.draft) {
+                  await bridge.event(binding.callbacks, { kind: 'progress', value: { phase: 'thinking', tool: event.draft.tool } });
+                }
               }
               checkpoint.run(seq, null, null, id);
             } else if (event.kind === "tool_call") {
