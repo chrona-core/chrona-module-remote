@@ -9,7 +9,7 @@ import { buildDaemon } from "./build";
 const token = "fake-daemon-validation-token-53cd";
 const fake = `#!${process.execPath}
 import { createInterface } from 'node:readline';
-import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 if (process.argv.includes('--version')) { console.log('0.85.0'); process.exit(0); }
 if (process.env.CHRONA_REMOTE_TOKEN) process.exit(8);
@@ -17,6 +17,10 @@ const arg = name => process.argv[process.argv.indexOf(name) + 1];
 const id = process.argv.includes('--session-id') ? arg('--session-id') : 'models';
 const file = join(arg('--session-dir'), id + '.jsonl');
 const model = { provider: 'test', id: 'fixture', name: 'Fixture' };
+if (id === 'models') {
+  const settings = existsSync('.pi/settings.json') ? '.pi/settings.json' : join(process.env.PI_CODING_AGENT_DIR, 'settings.json');
+  if (existsSync(settings)) model.id = JSON.parse(readFileSync(settings)).defaultModel;
+}
 const emit = event => console.log(JSON.stringify(event));
 const reply = (c, data = {}) => emit({ type: 'response', id: c.id, command: c.type, success: true, data });
 const extension = process.argv.includes('-e') ? arg('-e') : null;
@@ -202,13 +206,14 @@ test("[REMOTE-014] built daemon exposes an authenticated TLS listener and report
   }
 }, 15_000);
 
-test("[CHAT-080] [CHAT-086] [CHAT-087] [REMOTE-019] [PKIT-027] [REMOTE-009] [REMOTE-011] bundled daemon binds Pi commands, streams events, resumes and reconciles stops", async () => {
+test("[REMOTE-024] [CHAT-080] [CHAT-086] [CHAT-087] [REMOTE-019] [PKIT-027] [REMOTE-009] [REMOTE-011] bundled daemon binds Pi commands, streams events, resumes and reconciles stops", async () => {
   const darwin = process.platform === "darwin";
   const parked = darwin ? {} : { stopEvidence: "provider_idle" };
   const directory = await realpath(await mkdtemp(join(tmpdir(), "chrona-remote-daemon-test-")));
   const command = join(directory, "pi"), profile = join(directory, "profile"), workspace = join(directory, "workspace");
   await mkdir(profile);
-  await writeFile(command, fake, { mode: 0o700 });
+  await writeFile(command + "-old", fake.replace("id: 'fixture'", "id: 'old'"), { mode: 0o700 });
+  await symlink(command + "-old", command);
   const project = join(directory, "allowed", "project");
   await mkdir(join(project, ".git"), { recursive: true });
   await symlink(profile, join(directory, "allowed", "escape"));
@@ -261,7 +266,24 @@ test("[CHAT-080] [CHAT-086] [CHAT-087] [REMOTE-019] [PKIT-027] [REMOTE-009] [REM
     expect((await start("with-image", { contextKey: "b".repeat(64), prompt: "verify-image",
       images: [{ mime: "image/png", base64: "Zml4dHVyZQ==" }] })).status).toBe(200);
     expect((await until(async () => (await status("with-image")).outcome ?? undefined)).outcome).toBe("finished");
-    expect(await (await daemon.request("models")).json()).toMatchObject({ models: [{ id: "test/fixture", effort: { options: ["low", "high"] } }] });
+    expect(await (await daemon.request("models")).json()).toMatchObject({ defaultModel: "test/old" });
+    await writeFile(command + "-new", fake, { mode: 0o700 });
+    await symlink(command + "-new", command + "-next");
+    await rename(command + "-next", command);
+    expect(await (await daemon.request("models")).json()).toMatchObject({ defaultModel: "test/fixture", models: [{ id: "test/fixture", effort: { options: ["low", "high"] } }] });
+    expect((await daemon.request("pi-diagnostics", undefined, false)).status).toBe(401);
+    expect(await (await daemon.request("pi-diagnostics")).json()).toMatchObject({ version: "0.85.0", restricted: false, ssh: false });
+    await writeFile(join(profile, "settings.json"), JSON.stringify({ defaultModel: "astra" }));
+    expect(await (await daemon.request("models")).json()).toMatchObject({ defaultModel: "test/astra" });
+    await mkdir(join(project, ".pi"));
+    await writeFile(join(project, ".pi/settings.json"), JSON.stringify({ defaultModel: "project" }));
+    const projectPage = "models?cwd=" + encodeURIComponent(project);
+    expect(await (await daemon.request(projectPage)).json()).toMatchObject({ defaultModel: "test/project" });
+    await writeFile(join(project, ".pi/settings.json"), JSON.stringify({ defaultModel: "astra" }));
+    expect(await (await daemon.request(projectPage)).json()).toMatchObject({ defaultModel: "test/astra" });
+    expect((await daemon.request("models?cwd=" + encodeURIComponent(profile))).status).toBe(403);
+    await rm(join(project, ".pi"), { recursive: true });
+    await rm(join(profile, "settings.json"));
     expect((await daemon.request("directories", undefined, false)).status).toBe(401);
     expect(await (await daemon.request("environment")).json()).toMatchObject({ directoryPolicy: { mode: "restricted", allowedRoots: [workspace, join(directory, "allowed")] } });
     const browse = (path: string) => daemon.request(`directories?path=${encodeURIComponent(path)}`);
@@ -413,8 +435,14 @@ test("[CHAT-080] [CHAT-086] [CHAT-087] [REMOTE-019] [PKIT-027] [REMOTE-009] [REM
       const idlePid = Number((await readFile(join(project, "pi-pids"), "utf8")).trim().split("\n").at(-1));
       expect(idlePid).toBeGreaterThan(0);
       expect(() => process.kill(idlePid, 0)).not.toThrow();
+      await writeFile(join(profile, "settings.json"), JSON.stringify({ defaultModel: "fixture" }));
+      await start("profile-change", { cwd: project, sessionId: first.sessionId, prompt: "verify-reuse" });
+      expect(await until(async () => (await status("profile-change")).outcome ?? undefined)).toMatchObject({ sessionId: first.sessionId, outcome: "finished" });
+      const refreshedPid = Number((await readFile(join(project, "pi-pids"), "utf8")).trim().split("\n").at(-1));
+      expect(refreshedPid).not.toBe(idlePid);
+      expect(() => process.kill(idlePid, 0)).toThrow();
       await until(async () => {
-        try { process.kill(idlePid, 0); return undefined; }
+        try { process.kill(refreshedPid, 0); return undefined; }
         catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return true; throw error; }
       });
     }

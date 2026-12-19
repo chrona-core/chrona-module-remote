@@ -55,7 +55,7 @@ test.skipIf(!pi)("[CHAT-080] [CHAT-086] [CHAT-087] [CHAT-088] [REMOTE-020] [KERN
   } });
   cleanup.defer(() => { endParent.resolve(); endCancelledRequests.resolve(); model.stop(true); });
   await writeFile(join(profile, "models.json"), JSON.stringify({ providers: { fixture: { api: "openai-completions",
-    baseUrl: `${model.url.origin}/v1`, apiKey: "local-fixture", models: [{ id: "fixture" }] } } }));
+    baseUrl: `${model.url.origin}/v1`, apiKey: "local-fixture", models: [{ id: "fixture" }, { id: "alternate" }] } } }));
   const ambient = join(root, "ambient-loaded");
   await writeFile(join(profile, "extensions", "ambient.js"), `import { writeFileSync } from 'node:fs';
 export default pi => {
@@ -66,11 +66,20 @@ export default pi => {
 };
 `);
   const version = Bun.spawnSync([pi!, "--version"]).stdout.toString().trim();
+  const pin = join(root, "pi-version");
+  await writeFile(pin, version);
+  const wrapper = join(root, "user-pi");
+  const injected = join(root, "injected.mjs");
+  await writeFile(injected, `import { writeFileSync } from 'node:fs'; export default () => {
+    writeFileSync(${JSON.stringify(join(root, 'wrapper-env'))}, JSON.stringify([process.env.XDG_RUNTIME_DIR, !!process.env.SSH_AUTH_SOCK, !!process.env.CHRONA_REMOTE_TOKEN]));
+  }`);
+  await writeFile(wrapper, '#!/bin/sh\nexec "' + pi + '" --extension "' + injected + '" "$@"\n', { mode: 0o700 });
   const localBuild = join(root, "local-build"), daemonBuild = join(root, "daemon-build");
   await Promise.all([buildPiApplication(localBuild, join(import.meta.dir, "../chrona-module-pi")), buildDaemon(daemonBuild)]);
   const daemon = Bun.spawn([process.execPath, join(daemonBuild, "daemon.js"), "--listen", "127.0.0.1:0", "--workspace", workspace,
-    "--restrict-workspace", "--pi-profile", profile, "--pi", pi!, "--pi-version", version], {
-    env: { PATH: process.env.PATH, HOME: root, CHRONA_REMOTE_TOKEN: token }, stdout: "pipe", stderr: "inherit",
+    "--restrict-workspace", "--pi-profile", profile, "--pi", wrapper, "--pi-version", "1.5.2"], {
+    env: { PATH: process.env.PATH, HOME: root, CHRONA_REMOTE_TOKEN: token, CHRONA_PI_VERSION_FILE: pin, CHRONA_PI_CLEAN: pi!,
+      CHRONA_PI_ENV: "development,desktop", XDG_RUNTIME_DIR: root, SSH_AUTH_SOCK: "fixture" }, stdout: "pipe", stderr: "inherit",
   });
   cleanup.defer(async () => { daemon.kill(); await daemon.exited; });
   const reader = daemon.stdout.getReader();
@@ -78,6 +87,11 @@ export default pi => {
   reader.releaseLock();
   if (address.done) throw new Error(`Daemon exited with ${await daemon.exited}`);
   const { url } = JSON.parse(new TextDecoder().decode(address.value)) as { url: string };
+  const diagnostics = async () => (await fetch(url + "/v1/pi-diagnostics", { headers: { Authorization: "Bearer " + token } })).json();
+  await writeFile(pin, "1.3.0");
+  expect(await diagnostics()).toMatchObject({ version, pin: "1.3.0", restricted: false });
+  await writeFile(pin, version);
+  expect(await diagnostics()).toMatchObject({ version, pin: version, restricted: true });
   const revisions = new Map<string, string>();
   const delegated: unknown[] = [];
   async function call(target: string, args: Record<string, unknown>) {
@@ -148,6 +162,23 @@ export default pi => {
   expect(modelRequests).toHaveLength(1);
   expect(await readFile(ambient, "utf8")).toBe("ambient extension loaded");
   await rm(ambient);
+  const marker = join(root, "wrapper-env");
+  expect(await Bun.file(marker).json()).toEqual([root, false, false]);
+  await rm(marker);
+  const projectPi = join(projectCwd, ".pi");
+  await mkdir(join(projectPi, "extensions"), { recursive: true });
+  await writeFile(join(projectPi, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: "alternate" }));
+  await writeFile(join(projectPi, "extensions", "unexpected.mjs"), await readFile(injected));
+  const settings = join(profile, "settings.json");
+  for (const trust of ["never", "always"]) {
+    const contents = JSON.stringify({ defaultProvider: "fixture", defaultModel: "fixture", defaultProjectTrust: trust });
+    await writeFile(settings, contents);
+    expect(await inspect("models", { cwd: projectCwd })).toMatchObject({ data: { defaultModel: trust === "always" ? "fixture/alternate" : "fixture/fixture" } });
+    expect(await readFile(settings, "utf8")).toBe(contents);
+    expect(await Bun.file(marker).exists()).toBe(false);
+  }
+  await rm(settings);
+  await rm(projectPi, { recursive: true });
   const tool = { name: "m_fixture_echo", description: "Echo", reference: crypto.randomUUID(),
     parameters: { type: "object", properties: { value: { type: "string" } } } };
   for (const path of ["local", "remote", "remote-project"] as const) {
@@ -183,6 +214,7 @@ export default pi => {
   }
   expect(delegated).toEqual(Array.from({ length: 3 }, () => ({ reference: tool.reference, args: { value: "ping" }, key: "fixture-tool" })));
   expect(await Bun.file(ambient).exists()).toBe(false);
+  expect(await Bun.file(marker).exists()).toBe(false);
   endParent.resolve();
   await waitFor(async () => remoteStatus.parse(await remote.handle("status", { operationId: "parent" })).outcome ?? undefined);
   await expect(inspect('template', { name: 'workspace-report' }, 'parent')).rejects.toThrow();

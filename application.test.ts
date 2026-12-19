@@ -75,10 +75,12 @@ async function createFixture(serve: (request: Request, url: URL) => Response | P
   };
 }
 
-test("[REMOTE-001] [REMOTE-002] [REMOTE-004] application settings sort hosts, publish defaults and restore a removed provider under the same ID", async () => {
+test("[REMOTE-024] [REMOTE-001] [REMOTE-002] [REMOTE-004] application settings sort hosts, publish defaults and restore a removed provider under the same ID", async () => {
   await using fixture = await createFixture((_request, url) => {
     if (url.pathname === "/v1/health") return Response.json(daemonHealth);
     if (url.pathname === "/v1/models") return Response.json(modelPage);
+    if (url.pathname === "/v1/pi-diagnostics") return Response.json({ version: "1.10.0", pin: "1.8.0", restricted: false,
+      runtime: true, desktop: true, ssh: false, missing: ["ffmpeg"] });
     return new Response(null, { status: 404 });
   });
   const { handle, registrations, requests, endpoint } = fixture;
@@ -112,7 +114,7 @@ test("[REMOTE-001] [REMOTE-002] [REMOTE-004] application settings sort hosts, pu
   await fixture.activate();
   expect(registrations.get(providerId)).toEqual(original);
   const probe = { action: "item-action", collection: "hosts", itemKey: host.slug, actionId: "test" };
-  expect(await handle("settings", probe)).toEqual({ ok: true, message: expect.stringMatching(/^连接成功（\d+ ms），当前页 1 个模型$/) });
+  expect(await handle("settings", probe)).toEqual({ ok: true, message: expect.stringMatching(/^连接成功（\d+ ms）.*默认 fixture\/a.*Pi 1\.10\.0.*受限委派不可用（绑定 1\.8\.0）.*SSH Agent 未配置.*未找到 ffmpeg$/) });
   expect(await handle("settings", {})).toMatchObject({ values: { hosts: [
     { slug: disabled.slug, _status: { label: "已停用" } },
     { slug: host.slug, _status: { label: "在线", tone: "success", detail: providerId } },
@@ -688,7 +690,9 @@ test("[REMOTE-012] application routes inspections, uses public model pages and s
   const firstPage = await handle("inspect", { ...route, query: "models" });
   expect(firstPage).toEqual({ query: "models", version: 1, data: { ...modelPage, nextCursor: expect.any(String) } });
   expect(await handle("inspect", { ...route, query: "models", args: { cursor: firstPage.data.nextCursor } })).toMatchObject({ data: { nextCursor: null, models: [] } });
+  await expect(handle("inspect", { ...route, query: "models", args: { cwd: "/remote/project", cursor: firstPage.data.nextCursor } })).rejects.toMatchObject({ code: "conflict" });
   const environment = await handle("inspect", { ...route, query: "environment" });
+  expect(environment.data).toMatchObject({ projectModels: true });
   expect(environment).toMatchObject({ query: "environment", version: 1, data: { locality: "remote", hostId: host.slug, hostName: host.name, driver: "pi",
     driverLabel: "Pi", platform: "linux", defaultCwd: "/remote", directoryPolicy } });
   expect(environment.data).not.toHaveProperty("hostname");

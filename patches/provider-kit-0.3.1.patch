@@ -1,0 +1,263 @@
+diff --git a/src/driver.ts b/src/driver.ts
+index 36344e5..aefd6c6 100644
+--- a/src/driver.ts
++++ b/src/driver.ts
+@@ -25,7 +25,8 @@ export interface AgentSession {
+ export interface ProviderDriver {
+   commandsVersion?: 1;
+   health(): Promise<RemoteHealth>;
+-  listModels(cursor?: string): Promise<Json>;
++  listModels(cursor?: string, cwd?: string): Promise<Json>;
++  piDiagnostics?(): Promise<Json>;
+   recoverStop?(operationId: string): Promise<RemoteOutcome | null>;
+   stopIdle?(operationId: string, launchOperationId: string): Promise<void>;
+   closeIdle?(): Promise<void>;
+diff --git a/src/drivers/pi/adapter/pi-launch.ts b/src/drivers/pi/adapter/pi-launch.ts
+index 626c269..a940c7d 100644
+--- a/src/drivers/pi/adapter/pi-launch.ts
++++ b/src/drivers/pi/adapter/pi-launch.ts
+@@ -1,4 +1,4 @@
+-import { randomUUID } from "node:crypto";
++import { createHash, randomUUID } from "node:crypto";
+ import { existsSync, realpathSync, statSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { isAbsolute, join, relative, resolve, sep } from "node:path";
+@@ -14,6 +14,11 @@ export type PiProviderOptions = {
+   /** User-selected profile; omitted inherits PI_CODING_AGENT_DIR, then Pi's normal HOME/.pi/agent. */
+   agentDir?: string;
+   configurationRevision?: string;
++  /** Node-owned settings only. Never populated by a Run. */
++  userEnvironment?: readonly ("development" | "desktop" | "ssh" | "proxy")[];
++  userPath?: string;
++  cleanCommand?: string;
++  catalogCommand?: string;
+   /** Version binding for restricted delegation; ordinary operations discover the installed version. */
+   expectedVersion?: string; model?: string; resourcesFile?: string; executionMode?: "trusted-local" | "required-isolation";
+   chronaExtension: string; webExtension?: string | null; agentUrl?: string;
+@@ -75,9 +80,33 @@ export function configurationError(config: PiLaunchConfig): string | null {
+ /** Pi-owned environment transported by the host, including the user's selected profile. */
+ export const PI_MODEL_ENVIRONMENT_KEYS = ["PI_CODING_AGENT_DIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "XAI_API_KEY", "MISTRAL_API_KEY", "CEREBRAS_API_KEY", "KRILL_API_KEY", "DEEPSEEK_API_KEY"] as const;
+ /** Chrona/QQ/database secrets are not inherited. Pi's own model credentials remain its responsibility. */
++const groups = {
++  development: ["USER", "LOGNAME", "SHELL", "TMPDIR", "EDITOR", "VISUAL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
++    "NIX_PATH", "NIX_PROFILES", "NIX_SSL_CERT_FILE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "LC_PAPER", "LC_ADDRESS", "LC_NAME", "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION"],
++  desktop: ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"],
++  ssh: ["SSH_AUTH_SOCK"],
++  proxy: ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"],
++};
+ export function piEnvironment(config: PiLaunchConfig): NodeJS.ProcessEnv {
+   const allowed = ["HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", ...PI_MODEL_ENVIRONMENT_KEYS];
+-  return { ...Object.fromEntries(allowed.flatMap(key => process.env[key] === undefined ? [] : [[key, process.env[key]]])), HOME: process.env.HOME || homedir(), PI_CODING_AGENT_DIR: config.agentDir };
++  for (const group of config.options.userEnvironment ?? []) allowed.push(...groups[group]);
++  const env = Object.fromEntries(allowed.flatMap(key => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
++  if (config.options.userPath) env.PATH = config.options.userPath;
++  return { ...env, HOME: process.env.HOME || homedir(), PI_CODING_AGENT_DIR: config.agentDir };
++}
++
++/** File identities detect atomic profile switches even when the Pi version is unchanged. */
++export function piRevision(config: PiLaunchConfig, cwd?: string) {
++  const files = [config.command, config.options.catalogCommand, config.options.resourcesFile, config.extension,
++    ...config.resources.extensions, ...config.resources.skills, ...["settings.json", "models.json", "mcp.json", "trust.json", "extensions", "skills"].map(name => join(config.agentDir, name)),
++    ...(cwd ? ["settings.json", "extensions", "skills"].map(name => join(cwd, ".pi", name)) : [])];
++  const hash = createHash("sha256").update(JSON.stringify([cwd, piEnvironment(config)]));
++  for (const path of files) {
++    if (!path) continue;
++    const file = statSync(path, { bigint: true, throwIfNoEntry: false });
++    hash.update(JSON.stringify([path, file && [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].map(String)]));
++  }
++  return hash.digest("hex");
+ }
+ async function probe(config: PiLaunchConfig): Promise<{ ok: boolean; version: string; error?: string }> {
+   let timer: ReturnType<typeof setTimeout> | undefined;
+diff --git a/src/drivers/pi/adapter/pi-model-catalog.ts b/src/drivers/pi/adapter/pi-model-catalog.ts
+index 355d2bc..aea9bbf 100644
+--- a/src/drivers/pi/adapter/pi-model-catalog.ts
++++ b/src/drivers/pi/adapter/pi-model-catalog.ts
+@@ -32,16 +32,16 @@ export async function piModelCatalog(options: PiProviderOptions, cursor?: string
+   return piModelCatalogPage(await readPiModelCatalog(options), cursor);
+ }
+ 
+-export async function readPiModelCatalog(options: PiProviderOptions): Promise<ModelCatalog> {
+-  const config = piLaunchConfig(options);
++export async function readPiModelCatalog(options: PiProviderOptions, cwd?: string): Promise<ModelCatalog> {
++  const config = piLaunchConfig({ ...options, command: options.catalogCommand ?? options.command });
+   const error = await inspectPiLaunch(config, true);
+   if (error) throw new Error(error);
+   const child = (options.launch ?? launchPiProcess)({ file: config.command,
+     args: ["--mode", "rpc", "--no-session", "--no-tools", "--no-extensions", "--no-skills", "--no-prompt-templates",
+-      // Read Pi's local catalog without waiting for a Pi 1.8 startup network refresh.
+-      ...(config.version === "1.8.0" ? ["--offline"] : []),
++      // Modern Pi can refresh its catalog over the network on startup.
++      ...(/^1\.(?:[89]|[1-9]\d+)\./.test(config.version) ? ["--offline", "--no-mcp", "--no-context-files", "--no-themes"] : []),
+       ...config.resources.extensions.flatMap(extension => ["-e", extension])],
+-    cwd: existsSync(config.agentDir) ? config.agentDir : homedir(), env: piEnvironment(config), timeoutMs: 8000, helperPath: options.processHelper });
++    cwd: cwd ?? (existsSync(config.agentDir) ? config.agentDir : homedir()), env: piEnvironment(config), timeoutMs: 8000, helperPath: options.processHelper });
+   let bytes = 0;
+   child.stdout.on("data", (chunk: Buffer) => {
+     bytes += chunk.byteLength;
+diff --git a/src/drivers/pi/adapter/pi-provider.ts b/src/drivers/pi/adapter/pi-provider.ts
+index cdd75dd..7b8a7d4 100644
+--- a/src/drivers/pi/adapter/pi-provider.ts
++++ b/src/drivers/pi/adapter/pi-provider.ts
+@@ -14,7 +14,7 @@ import { createPiCompletion } from "./pi-completion";
+ import { launchPiProcess, type PiProcess } from "./pi-process";
+ import { supportsLivePiTools } from "./pi-resources";
+ import { formatDeferredToolPrompt } from "../../../shell/tool-discovery";
+-import { inspectPiLaunch, piArguments, piEnvironment, piLaunchConfig, profileOverlaps, type PiLaunchConfig, type PiProviderOptions } from "./pi-launch";
++import { inspectPiLaunch, piArguments, piEnvironment, piLaunchConfig, piRevision, profileOverlaps, type PiLaunchConfig, type PiProviderOptions } from "./pi-launch";
+ export type { PiProviderOptions } from "./pi-launch";
+ 
+ type Result = Awaited<ReturnType<ProviderAdapter["start"]>["done"]>;
+@@ -575,7 +575,7 @@ class PiRun {
+       const browser = config.browserExtension && !restricted ? config.options.browsers?.ensure() ?? null : null;
+       const args = piArguments(config, { ...this.input, sessionId: "session" }, this.input.systemPrompt, browser);
+       const liveTools = this.liveTools(config);
+-      const key = JSON.stringify([config.command, config.version, config.agentDir, config.options.configurationRevision,
++      const key = JSON.stringify([piRevision(config, this.input.cwd), config.command, config.version, config.agentDir, config.options.configurationRevision,
+         config.options.executionMode, browser, resolve(this.input.cwd), resolve(this.input.sessionDir), args, this.input.resources,
+         ...(liveTools ? [] : [Boolean(this.input.beforeAgentStart), this.toolDefinitions()])]);
+       if (this.input.tools?.length && !this.input.callTool) throw new Error("Pi Run tool callback is missing");
+@@ -680,7 +680,7 @@ class PiRun {
+     void call.then(() => this.toolCalls.delete(call));
+   }
+   start(config: PiLaunchConfig) {
+-    this.secrets = [this.input.token, ...Object.entries(piEnvironment(config)).flatMap(([key, value]) => key.endsWith("API_KEY") && value ? [value] : [])];
++    this.secrets = [this.input.token, ...Object.entries(piEnvironment(config)).flatMap(([key, value]) => (/API_KEY$|_PROXY$/i.test(key)) && value ? [value] : [])];
+     const events = this.input.events;
+     if (events?.output) this.output = createOutput(events.output.bind(events), error =>
+       console.error(JSON.stringify({ component: "pi", event: "output_delivery_failed", error: this.redact(String(error)) })), () => this.secrets);
+diff --git a/src/drivers/pi/index.ts b/src/drivers/pi/index.ts
+index bf19cbd..cecc992 100644
+--- a/src/drivers/pi/index.ts
++++ b/src/drivers/pi/index.ts
+@@ -7,9 +7,9 @@ import { piTranscriptPage } from "./adapter/pi-transcript";
+ import { createPiToolProgress, mergePiSubagentCompletion, projectPiSubagents } from "./adapter/subagent-transcript";
+ import type { SubagentProjection } from "../../../internal/contracts/src/steward/index";
+ import { findPiSessionFile } from "./adapter/pi-session-resume";
+-import { piModelCatalog } from "./adapter/pi-model-catalog";
++import { readPiModelCatalog, piModelCatalogPage } from "./adapter/pi-model-catalog";
+ import { launchPiProcess } from "./adapter/pi-process";
+-import { inspectPiLaunch, piLaunchConfig } from "./adapter/pi-launch";
++import { inspectPiLaunch, piEnvironment, piLaunchConfig, piRevision } from "./adapter/pi-launch";
+ import { modernPi } from "./adapter/pi-resources";
+ import type { AgentDriver, LocalProviderDriver, RemoteOutcome, ToolResult } from "../../driver";
+ import { digestOf, ProviderError } from "../../shell/operations";
+@@ -49,7 +49,8 @@ export function createPiDriver(remote?: RemotePi): LocalProviderDriver<PiProvide
+ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): AgentDriver {
+   const provider = createPiProvider(options);
+   const sessions = createPiSessions();
+-  const config = piLaunchConfig(options);
++  const minimal = () => ({ ...options, command: options.cleanCommand ?? options.command, userEnvironment: undefined, userPath: undefined });
++  let catalog: { revision: string; expires: number; pending: ReturnType<typeof readPiModelCatalog> } | undefined;
+   const contexts = new Set<string>();
+   return {
+     commandsVersion: 1,
+@@ -58,9 +59,30 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
+         hostname: hostname(), platform: platform(), workspaceRoot: workspace, beforeAgentStart: true };
+     },
+     async restrictedConversationVersion(fresh = false) {
++      const config = piLaunchConfig(minimal());
+       return modernPi(config.version) && await inspectPiLaunch(config, !fresh, true) === null ? config.version : null;
+     },
+-    listModels: cursor => piModelCatalog(options, cursor),
++    async piDiagnostics() {
++      const config = piLaunchConfig(minimal());
++      const normal = piLaunchConfig(options);
++      const error = await inspectPiLaunch(normal, true);
++      const env = piEnvironment(normal);
++      const tools = ["git", "bun", "node", "nix", "python3", "ffmpeg", "ffprobe", "rea", "google-chrome", "agent-browser"];
++      return { version: error ? null : normal.version, pin: config.options.expectedVersion ?? "1.5.2",
++        restricted: modernPi(config.version) && await inspectPiLaunch(config, true, true) === null,
++        runtime: !!env.XDG_RUNTIME_DIR, desktop: !!(env.DISPLAY || env.WAYLAND_DISPLAY), ssh: !!env.SSH_AUTH_SOCK,
++        missing: tools.filter(tool => !Bun.which(tool, { PATH: env.PATH ?? "" })) };
++    },
++    async listModels(cursor, cwd) {
++      const normal = piLaunchConfig(options);
++      const revision = piRevision(normal, cwd);
++      if (!catalog || catalog.revision !== revision || catalog.expires <= Date.now()) {
++        const pending = readPiModelCatalog(options, cwd);
++        catalog = { revision, expires: Date.now() + 15_000, pending };
++        void pending.catch(() => { if (catalog?.pending === pending) catalog = undefined; });
++      }
++      return piModelCatalogPage(await catalog.pending, cursor);
++    },
+     closeIdle: () => sessions.close(),
+     async stopIdle(id, launchId) {
+       if (await sessions.stopIdle(id)) return;
+@@ -75,7 +97,8 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
+         ? "Daemon restarted before Pi launched" : "Daemon restarted. Pi descendants are confirmed stopped; the previous turn outcome is unknown." };
+     },
+     async startSession(run, emit, beforeLaunch, restriction) {
+-      if (restriction && (!modernPi(config.version) || restriction.piVersion !== config.version)) {
++      const launchOptions = restriction ? minimal() : options;
++      if (restriction && (!modernPi(restriction.piVersion) || restriction.piVersion !== (launchOptions.expectedVersion ?? "1.5.2"))) {
+         throw new ProviderError("conflict", "Restricted Pi version changed");
+       }
+       if (contexts.has(run.contextKey)) {
+@@ -90,7 +113,7 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
+         const cwd = run.cwd ?? context.cwd;
+         const launcher = localProcessLauncher(receipts, run.operationId);
+         let sessionId = run.sessionId;
+-        const backend = sessions.createProvider({ ...options,
++        const backend = sessions.createProvider({ ...launchOptions,
+           onSessionIdentified: id => { sessionId = id; }, onSessionReuse: beforeLaunch, launch: input => {
+           if (!input.args.includes("--session-dir")) return (options.launch ?? launchPiProcess)(input);
+           beforeLaunch();
+diff --git a/src/transport/remote-client.ts b/src/transport/remote-client.ts
+index 9d39ebc..f40ab93 100644
+--- a/src/transport/remote-client.ts
++++ b/src/transport/remote-client.ts
+@@ -90,7 +90,17 @@ export function createRemoteClient(endpoint: string, token: string, transport =
+       for (const [name, value] of Object.entries(fileReadArgs.parse(args))) if (value !== undefined) query.set(name, String(value));
+       return fileReadResult.parse(await (await request(`file?${query}`)).json());
+     },
+-    async models(cursor?: string) { return providerModelsV1.parse(await (await request(cursor ? `models?cursor=${encodeURIComponent(cursor)}` : "models")).json()); },
++    async piDiagnostics() {
++      return z.strictObject({ version: z.string().max(40).nullable(), pin: z.string().max(40), restricted: z.boolean(),
++        runtime: z.boolean(), desktop: z.boolean(), ssh: z.boolean(), missing: z.array(z.string().regex(/^[a-z0-9.-]{1,32}$/)).max(20) })
++        .parse(await (await request("pi-diagnostics", undefined, { timeoutMs: 8000 })).json());
++    },
++    async models(cursor?: string, cwd?: string) {
++      const query = new URLSearchParams();
++      if (cursor) query.set("cursor", cursor);
++      if (cwd) query.set("cwd", cwd);
++      return providerModelsV1.parse(await (await request(query.size ? "models?" + query : "models", undefined, { timeoutMs: 12_000 })).json());
++    },
+     async start(run: z.infer<typeof remoteRun>) {
+       return z.object({ operationId: z.literal(run.operationId) }).strict().parse(await (await request("operations/start", { run, digest: digestOf(run) })).json());
+     },
+diff --git a/src/transport/remote-daemon.ts b/src/transport/remote-daemon.ts
+index 312fe19..4cff718 100644
+--- a/src/transport/remote-daemon.ts
++++ b/src/transport/remote-daemon.ts
+@@ -6,7 +6,7 @@ import { isAbsolute, relative, sep } from "node:path";
+ import { hostname, platform } from "node:os";
+ import type { DirectoryBrowser } from "./directories";
+ import { createWorktreeTool, inspectWorkspace, workspaceArgs, worktreeArgs } from "./workspace";
+-import { describePreviewPath, fileReadArgs, previewPathArgs, readBoundedFile, streamPreviewFile } from "./files";
++import { describePreviewPath, openPreviewPath, fileReadArgs, previewPathArgs, readBoundedFile, streamPreviewFile } from "./files";
+ import type { AgentDriver, AgentSession, RemoteEvent } from "../driver";
+ import { createOperations, digestOf, ProviderError } from "../shell/operations";
+ import { commandDirectory } from "../shell/commands";
+@@ -261,7 +261,20 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
+         }));
+         return Response.json(file.encoding === "utf8" ? redactTranscript(file, secrets) : file, { headers: { "cache-control": "no-store" } });
+       }
+-      if (route === "GET /v1/models") return Response.json(redactTranscript(await driver.listModels(z.string().max(500).optional().parse(url.searchParams.get("cursor") ?? undefined)), secrets));
++      if (route === "GET /v1/pi-diagnostics" && driver.piDiagnostics) return Response.json(redactTranscript(await driver.piDiagnostics(), secrets));
++      if (route === "GET /v1/models") {
++        const path = url.searchParams.get("cwd");
++        if (path !== null && (!directories || driverId !== "pi")) throw new ProviderError("invalid", "No project catalog");
++        const cwd = path === null ? undefined : await directories!.resolve(path);
++        if (cwd && directories) {
++          // Apply directory policy before Pi evaluates project trust.
++          const file = await openPreviewPath(directories, { path: ".pi/settings.json", baseDir: cwd }).catch(error => {
++            if (!(error instanceof ProviderError && error.code === "not_found")) throw error;
++          });
++          if (file) await file.handle.close();
++        }
++        return Response.json(redactTranscript(await driver.listModels(z.string().max(500).optional().parse(url.searchParams.get("cursor") ?? undefined), cwd), secrets));
++      }
+       if (route === "POST /v1/operations/start") return await start(request);
+       if (route === "GET /v1/restricted-projects") return Response.json(await restrictedCapability());
+       if (route === "POST /v1/operations/start-restricted") return await start(request, true);

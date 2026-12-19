@@ -2,6 +2,17 @@
 
 Registers Pi and optional Codex providers running on remote hosts with Chrona. The build produces the module and a standalone Bun daemon used on the remote host.
 
+## Pi launch configuration
+
+Use a stable absolute path for `--pi`. New processes follow profile symlinks. Keep configuration writes in the host activation step. The launcher must support read-only version probes. Set these options in the supervising service environment. Changes to service variables require a new supervisor process.
+
+- `CHRONA_PI_ENV` accepts comma-separated groups. The default is the minimal model environment. `development` adds user, Nix, XDG, shell and locale settings. `desktop` adds the user runtime, D-Bus and display variables. `ssh` and `proxy` independently opt into agent and proxy access. Grant only on trusted nodes.
+- `CHRONA_PI_PATH` sets the user tool search path for normal Pi and model discovery. Use absolute trusted directories. Shell startup scripts do not run.
+- `CHRONA_PI_CLEAN` selects the restricted Pi executable. Use an absolute path with model authentication and no injected extensions. Without this option the service assumes the main executable meets that requirement. The version file at `CHRONA_PI_VERSION_FILE` overrides `--pi-version` for the strict delegation pin. Keep it bound to the clean package.
+- `CHRONA_PI_CATALOG` selects a model-only launcher. It defaults to the clean command, then the main executable. Include trusted model registrations here. Pi evaluates project trust and defaults in the approved working directory with automatic extensions disabled. Project-only model extensions require separate registration in the catalog launcher.
+
+Test the connection in Remote settings to see the installed version, delegation compatibility, default model and missing tools. The bundled Bun patch carries the matching Provider Kit changes until a package upgrade.
+
 Builds resolve the locked `@chrona-org` packages through an npm-compatible registry. Type checking uses the Chrona SDK declarations under `.chrona/chrona/`, which Author provides in exported workspaces.
 
 ```sh

@@ -19,6 +19,7 @@
     "meta.json",
     "module.json",
     "package.json",
+    "patches/provider-kit-0.3.1.patch",
     "prepare-launcher.ts",
     "runtime.ts",
     "schema.ts",
@@ -29,7 +30,7 @@
   "artifacts": [
     {
       "path": "daemon.js",
-      "sha256": "fd80ea885624f4631ec0c0a486e8ae6d17f91292a5d8c0b2b7c9ec487f28abce"
+      "sha256": "1b9a2c73bcb2f844f3ab0f4d10f7768342b484dbce9fa1d7af434ee4032fa3fb"
     },
     {
       "path": "launcher.js",
@@ -37,11 +38,11 @@
     },
     {
       "path": "material-test.js",
-      "sha256": "38c247b588768798db8287b51d84bcd883b8dd2bcee470c3cb5e5474c4214151"
+      "sha256": "c6558f6d406868943af01cce247bb027b14a8c4e74c5ce07599ee220fdc99c92"
     },
     {
       "path": "runtime.js",
-      "sha256": "a3182dfe2f2e86d8bd174348708f94fa712e20174a0f3de6bad96b1438aac406"
+      "sha256": "6406339bf3d148ca3f1da3377dc945f7b9d04f15745f86e785cd18454d8cdb2c"
     },
     {
       "path": "THIRD-PARTY-NOTICES.txt",
@@ -52,7 +53,7 @@
     "commands": [
       "bun run build --release"
     ],
-    "toolchain": "Bun 1.4.4",
+    "toolchain": "Bun 1.4.5",
     "target": "bun"
   }
 }

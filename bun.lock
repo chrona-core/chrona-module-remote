@@ -18,6 +18,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "@chrona-org/provider-kit@0.3.1": "patches/provider-kit-0.3.1.patch",
+  },
   "packages": {
     "@chrona-org/provider-kit": ["@chrona-org/provider-kit@0.3.1", "", { "dependencies": { "@chrona-org/sdk": "0.4.0-rc.2", "zod": "4.6.7" } }, "sha512-ZRWkkhKkIoNZmK1DUhqG2SMl57WBC21A2RkryVqxVTaGY3WiWFvnic0wq7utHdX3NLYjtfGw+MP5Q/NrTbj/2g=="],
 

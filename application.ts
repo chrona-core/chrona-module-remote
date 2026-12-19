@@ -90,7 +90,9 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   const executingTools = new Map<string, Promise<void>>();
   const pollWake = new Map<string, AbortController>();
   const stopping = new AbortController();
+  // Pi caches full catalogs at the daemon where profile/launcher changes are observable.
   const modelCache = createModelCache<ModelsData>(15_000);
+  const piPages = createModelCache<ModelsData>(0);
   let mutations: Promise<unknown> = Promise.resolve();
   let registrationDirty = true;
   const hostProbes = new Map<string, { revision: string; available: boolean }>();
@@ -475,7 +477,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       z.strictObject({}).parse(input.args);
       const { remote, token } = await client(host);
       const { hostname: _hostname, ...environment } = await remote.environment();
-      const data = { locality: "remote", hostId: host.slug, hostName: host.name, driver, driverLabel: driverLabels[driver], ...environment };
+      const data = { locality: "remote", hostId: host.slug, hostName: host.name, driver, driverLabel: driverLabels[driver], ...(driver === "pi" && { projectModels: true }), ...environment };
       return { query: input.query, version: 1, data: redactTranscript(data, [token]) };
     }
     if (input.query === "directories") {
@@ -496,12 +498,13 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       return { query: input.query, version: 1, data: file.encoding === "utf8" ? redactTranscript(file, [token]) : file };
     }
     if (input.query !== "models") throw new ProviderError("invalid", "Unsupported remote provider inspection");
-    const { cursor } = z.strictObject({ cursor: z.string().min(1).max(600).optional() }).parse(input.args);
-    const data = await modelCache.read(
-      driver === "pi" ? revision(host) : `${driver}:${revision(host)}`, cursor,
+    const { cursor, cwd } = z.strictObject({ cursor: z.string().min(1).max(600).optional(), cwd: z.string().min(1).max(4096).optional() }).parse(input.args);
+    if (cwd && driver !== "pi") throw new ProviderError("invalid", "Project catalogs require Pi");
+    const data = await (driver === "pi" ? piPages : modelCache).read(
+      driver === "pi" ? (cwd ? digestOf([revision(host), cwd]) : revision(host)) : `${driver}:${revision(host)}`, cursor,
       async rawCursor => {
         const { remote, token } = await client(host, driver);
-        return redactTranscript(await remote.models(rawCursor), [token]);
+        return redactTranscript(await remote.models(rawCursor, cwd), [token]);
       },
       error => log("models_unavailable", error),
     );
@@ -630,9 +633,13 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
           if (!host || !result.available) return { ok: false, message: result.error ?? "主机不可用" };
           const latency = Math.round(performance.now() - started);
           try {
-            const { remote } = await client(host);
-            const catalog = await remote.models();
-            return { ok: true, message: `连接成功（${latency} ms），当前页 ${catalog.models.length} 个模型` };
+            const { remote, token } = await client(host);
+            const [catalog, info] = await Promise.all([remote.models().catch(() => null), remote.piDiagnostics().catch(() => null)]);
+            const details = [`连接成功（${latency} ms）`, catalog ? `当前页 ${catalog.models.length} 个模型 · 默认 ${catalog.defaultModel ?? '未确定'}` : '模型列表暂不可读'];
+            if (info) details.push(`Pi ${info.version ?? '未知'} · 受限委派${info.restricted ? '可用' : '不可用（绑定 ' + info.pin + '）'}`,
+              `运行时 ${info.runtime ? '已配置' : '未配置'} · 桌面 ${info.desktop ? '已配置' : '未配置'} · SSH Agent ${info.ssh ? '已配置' : '未配置'}`,
+              info.missing.length ? '未找到 ' + info.missing.join(', ') : '常用工具齐全');
+            return { ok: true, message: redact(details.join(' · '), [token]) };
           } catch {
             return { ok: true, message: `连接成功（${latency} ms），模型列表暂不可读` };
           }

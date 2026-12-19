@@ -130,7 +130,7 @@ export async function buildModule(output: string) {
   await stageModuleMaterial(outdir, { sourceDirectory: import.meta.dir,
     source: ["LICENSE", "README.md", "application.ts", "build.ts", "bun.lock", "daemon-cli.ts", "daemon-maintenance.ts", "daemon-release.json", "docs/behavior-spec.md",
       "launcher-cli.ts", "launcher.ts", "maintenance.ts", "prepare-launcher.ts", "updates.ts",
-      "hosts-config.ts", "index.ts", "material-test.ts", "meta.json", "module.json", "package.json", "runtime.ts",
+      "hosts-config.ts", "index.ts", "material-test.ts", "meta.json", "module.json", "package.json", "patches/provider-kit-0.3.1.patch", "runtime.ts",
       "schema.ts", "test-entry.ts", "tsconfig.json"],
     artifacts: ["runtime.js", "material-test.js", "daemon.js", "launcher.js", "THIRD-PARTY-NOTICES.txt"],
     build: { commands: ["bun run build --release"], toolchain: `Bun ${Bun.version}`, target: "bun" } });

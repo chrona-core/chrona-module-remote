@@ -1,6 +1,8 @@
 import { managedDaemon, operationCount } from './daemon-maintenance';
+import { z } from "zod";
+import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { mkdir, realpath, writeFile, readFile } from "node:fs/promises";
+import { access, constants, mkdir, realpath, writeFile, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { createHash } from "node:crypto";
 import { createCodexDriver } from "@chrona-org/provider-kit/drivers/codex";
@@ -55,8 +57,10 @@ export async function main(args = process.argv.slice(2)) {
   if (!token || /\s/.test(token) || !values.workspace) throw new Error("Set CHRONA_REMOTE_TOKEN and --workspace");
   const endpoint = /^(\[[^\]]+\]|[^:]+):(\d{1,5})$/.exec(values.listen);
   if (!endpoint || Number(endpoint[2]) > 65_535) throw new Error("--listen requires host:port");
-  const command = values.pi ? await realpath(values.pi) : Bun.which("pi");
+  // Keep the configured launcher path so new Pi processes follow profile upgrades.
+  const command = values.pi ? resolve(values.pi) : Bun.which("pi");
   if (!command) throw new Error("Pi executable not found; set --pi");
+  await access(command, constants.X_OK);
   const root = resolve(values.workspace);
   await mkdir(root, { recursive: true, mode: 0o700 });
   const workspace = await realpath(root), state = join(workspace, ".remote-agent-daemon");
@@ -66,7 +70,20 @@ export async function main(args = process.argv.slice(2)) {
   const processHelper = await resolveGuardian(resources, values.guardian);
   const chronaExtension = await embeddedAsset(resources, "mjs", Buffer.from(DAEMON_TOOL_EXTENSION), 0o600);
   const agentDir = values["pi-profile"] ? await realpath(values["pi-profile"]) : undefined;
-  const driver = createPiDriver({ workspace, receipts, options: { command, agentDir, expectedVersion: values["pi-version"], chronaExtension, processHelper, workspaceRoot: workspace } });
+  const versionFile = process.env.CHRONA_PI_VERSION_FILE;
+  function readVersionPin() {
+    if (!versionFile) return values["pi-version"]!;
+    try {
+      const version = readFileSync(versionFile, "utf8").trim();
+      if (/^1\.\d+\.\d+$/.test(version)) return version;
+    } catch { /* Fail closed for restricted delegation while a profile is switching. */ }
+    return "unavailable";
+  }
+  const userEnvironment = z.array(z.enum(["development", "desktop", "ssh", "proxy"])).parse(process.env.CHRONA_PI_ENV?.split(",") ?? []);
+  const cleanCommand = process.env.CHRONA_PI_CLEAN;
+  const catalogCommand = process.env.CHRONA_PI_CATALOG ?? cleanCommand;
+  const driver = createPiDriver({ workspace, receipts, options: { command, agentDir, get expectedVersion() { return readVersionPin(); }, chronaExtension, processHelper, workspaceRoot: workspace,
+    cleanCommand, catalogCommand, userEnvironment, userPath: process.env.CHRONA_PI_PATH } });
   const roots = values["allow-root"] ?? [];
   const directories = await createDirectoryBrowser(workspace, (values["restrict-workspace"] || roots.length) ? [workspace, ...roots.map(path => resolve(path))] : []);
   let codex: { driver: ReturnType<typeof createCodexDriver>; journal: string } | undefined;
@@ -86,7 +103,7 @@ export async function main(args = process.argv.slice(2)) {
     await server.stop(false);
     await daemon.close();
     process.exit(75);
-  }, undefined, { configuredPi: values['pi-version'], codex: !!codex }) : undefined;
+  }, undefined, { get configuredPi() { return readVersionPin(); }, codex: !!codex }) : undefined;
   const server = Bun.serve({ hostname: listenHost, port: Number(endpoint[2]),
     ...(cert && key ? { tls: { cert: Bun.file(cert), key: Bun.file(key) } } : {}),
     maxRequestBodySize: daemon.maxBody, fetch: managed?.fetch ?? daemon.fetch });
