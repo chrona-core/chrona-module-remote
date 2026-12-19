@@ -344,8 +344,9 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
             } else if (event.kind === "live_tool") {
               if (binding) {
                 const progress = binding.progress ??= new Map();
+                const previous = progress.get(event.callId);
                 progress.delete(event.callId);
-                if (event.output || event.subagents?.length) progress.set(event.callId, event);
+                if (event.draft || event.output || event.subagents?.length) progress.set(event.callId, { ...previous, ...event });
                 if (progress.size > 32) progress.delete(progress.keys().next().value!);
               }
               checkpoint.run(seq, null, null, id);
@@ -543,16 +544,22 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
         if (item.subagent) children.push(item.subagent);
         results.set(key, children);
       }
+      const drafts = new Map(binding?.progress);
       const items = tail.flatMap(item => {
         if (item.kind !== "tool" || !item.callId) return [item];
+        drafts.delete(item.callId);
         const finished = results.get(item.callId);
         const progress = finished ? undefined : binding?.progress?.get(item.callId);
         const subagents = finished ?? progress?.subagents;
         if (subagents?.length) return attachPiSubagents(item, subagents);
-        return [progress?.output ? { ...item, output: progress.output } : item];
+        return [{ ...item, ...(progress?.output && { output: progress.output }),
+          ...(progress?.draft && !item.toolPhase && { toolPhase: progress.draft.toolPhase }) }];
       }).slice(-limit);
       if (partial && input.runId) items.push({ id: input.runId, at: new Date().toISOString(), kind: "text", text: partial, partial: true, ...(binding?.thinking ? { thinking: true } : {}) });
-      return items;
+      for (const [callId, { draft }] of drafts) if (draft && input.runId && !results.has(callId)) {
+        items.push({ ...draft, id: input.runId, kind: 'tool', callId, partial: true });
+      }
+      return items.slice(-input.limit);
     } finally { store.close(); }
   }
   async function settingsView() {

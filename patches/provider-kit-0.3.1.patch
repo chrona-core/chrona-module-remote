@@ -1,30 +1,33 @@
+diff --git a/internal/contracts/src/steward/local-runtime.ts b/internal/contracts/src/steward/local-runtime.ts
+index 79109f6..d5f24e2 100644
+--- a/internal/contracts/src/steward/local-runtime.ts
++++ b/internal/contracts/src/steward/local-runtime.ts
+@@ -26,3 +26,5 @@ function transcriptSchema<T extends z.ZodType>(projection: T) {
+     z.object({ id: z.string().optional(), at: z.string(), kind: z.literal("user"), inputDigest: z.string().regex(/^[0-9a-f]{64}$/) }).strict(),
+-    z.object({ id: z.string().optional(), messageId, at: z.string(), kind: z.literal("tool"), callId: z.string().optional(), tool: z.string(), args: z.string(), output: z.string().max(24_000).optional(), subagent }).strict(),
++    z.object({ id: z.string().optional(), messageId, at: z.string(), kind: z.literal("tool"), callId: z.string().optional(), tool: z.string(), args: z.string(),
++      partial: z.literal(true).optional(), argumentChars: z.number().int().nonnegative().optional(),
++      toolPhase: z.enum(["generating", "ready", "executing", "interrupted"]).optional(), output: z.string().max(24_000).optional(), subagent }).strict(),
+     z.object({ id: z.string().optional(), at: z.string(), kind: z.literal("result"), callId: z.string().optional(), tool: z.string(), text: z.string(), error: z.boolean(), batchDetails: runtimeBatchDetailsSchema.optional(), subagent }).strict(),
 diff --git a/src/driver.ts b/src/driver.ts
 index 36344e5..aefd6c6 100644
 --- a/src/driver.ts
 +++ b/src/driver.ts
-@@ -25,7 +25,8 @@ export interface AgentSession {
- export interface ProviderDriver {
-   commandsVersion?: 1;
+@@ -27,3 +27,4 @@ export interface ProviderDriver {
    health(): Promise<RemoteHealth>;
 -  listModels(cursor?: string): Promise<Json>;
 +  listModels(cursor?: string, cwd?: string): Promise<Json>;
 +  piDiagnostics?(): Promise<Json>;
    recoverStop?(operationId: string): Promise<RemoteOutcome | null>;
-   stopIdle?(operationId: string, launchOperationId: string): Promise<void>;
-   closeIdle?(): Promise<void>;
 diff --git a/src/drivers/pi/adapter/pi-launch.ts b/src/drivers/pi/adapter/pi-launch.ts
 index 626c269..a940c7d 100644
 --- a/src/drivers/pi/adapter/pi-launch.ts
 +++ b/src/drivers/pi/adapter/pi-launch.ts
-@@ -1,4 +1,4 @@
+@@ -1,2 +1,2 @@
 -import { randomUUID } from "node:crypto";
 +import { createHash, randomUUID } from "node:crypto";
  import { existsSync, realpathSync, statSync } from "node:fs";
- import { homedir } from "node:os";
- import { isAbsolute, join, relative, resolve, sep } from "node:path";
-@@ -14,6 +14,11 @@ export type PiProviderOptions = {
-   /** User-selected profile; omitted inherits PI_CODING_AGENT_DIR, then Pi's normal HOME/.pi/agent. */
-   agentDir?: string;
+@@ -16,2 +16,7 @@ export type PiProviderOptions = {
    configurationRevision?: string;
 +  /** Node-owned settings only. Never populated by a Run. */
 +  userEnvironment?: readonly ("development" | "desktop" | "ssh" | "proxy")[];
@@ -32,11 +35,7 @@ index 626c269..a940c7d 100644
 +  cleanCommand?: string;
 +  catalogCommand?: string;
    /** Version binding for restricted delegation; ordinary operations discover the installed version. */
-   expectedVersion?: string; model?: string; resourcesFile?: string; executionMode?: "trusted-local" | "required-isolation";
-   chronaExtension: string; webExtension?: string | null; agentUrl?: string;
-@@ -75,9 +80,33 @@ export function configurationError(config: PiLaunchConfig): string | null {
- /** Pi-owned environment transported by the host, including the user's selected profile. */
- export const PI_MODEL_ENVIRONMENT_KEYS = ["PI_CODING_AGENT_DIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "XAI_API_KEY", "MISTRAL_API_KEY", "CEREBRAS_API_KEY", "KRILL_API_KEY", "DEEPSEEK_API_KEY"] as const;
+@@ -77,5 +82,29 @@ export const PI_MODEL_ENVIRONMENT_KEYS = ["PI_CODING_AGENT_DIR", "SSL_CERT_FILE"
  /** Chrona/QQ/database secrets are not inherited. Pi's own model credentials remain its responsibility. */
 +const groups = {
 +  development: ["USER", "LOGNAME", "SHELL", "TMPDIR", "EDITOR", "VISUAL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
@@ -67,23 +66,18 @@ index 626c269..a940c7d 100644
 +  }
 +  return hash.digest("hex");
  }
- async function probe(config: PiLaunchConfig): Promise<{ ok: boolean; version: string; error?: string }> {
-   let timer: ReturnType<typeof setTimeout> | undefined;
 diff --git a/src/drivers/pi/adapter/pi-model-catalog.ts b/src/drivers/pi/adapter/pi-model-catalog.ts
 index 355d2bc..aea9bbf 100644
 --- a/src/drivers/pi/adapter/pi-model-catalog.ts
 +++ b/src/drivers/pi/adapter/pi-model-catalog.ts
-@@ -32,16 +32,16 @@ export async function piModelCatalog(options: PiProviderOptions, cursor?: string
-   return piModelCatalogPage(await readPiModelCatalog(options), cursor);
- }
- 
+@@ -34,4 +34,4 @@ export async function piModelCatalog(options: PiProviderOptions, cursor?: string
+
 -export async function readPiModelCatalog(options: PiProviderOptions): Promise<ModelCatalog> {
 -  const config = piLaunchConfig(options);
 +export async function readPiModelCatalog(options: PiProviderOptions, cwd?: string): Promise<ModelCatalog> {
 +  const config = piLaunchConfig({ ...options, command: options.catalogCommand ?? options.command });
    const error = await inspectPiLaunch(config, true);
-   if (error) throw new Error(error);
-   const child = (options.launch ?? launchPiProcess)({ file: config.command,
+@@ -40,6 +40,6 @@ export async function readPiModelCatalog(options: PiProviderOptions): Promise<Mo
      args: ["--mode", "rpc", "--no-session", "--no-tools", "--no-extensions", "--no-skills", "--no-prompt-templates",
 -      // Read Pi's local catalog without waiting for a Pi 1.8 startup network refresh.
 -      ...(config.version === "1.8.0" ? ["--offline"] : []),
@@ -93,46 +87,162 @@ index 355d2bc..aea9bbf 100644
 -    cwd: existsSync(config.agentDir) ? config.agentDir : homedir(), env: piEnvironment(config), timeoutMs: 8000, helperPath: options.processHelper });
 +    cwd: cwd ?? (existsSync(config.agentDir) ? config.agentDir : homedir()), env: piEnvironment(config), timeoutMs: 8000, helperPath: options.processHelper });
    let bytes = 0;
-   child.stdout.on("data", (chunk: Buffer) => {
-     bytes += chunk.byteLength;
 diff --git a/src/drivers/pi/adapter/pi-provider.ts b/src/drivers/pi/adapter/pi-provider.ts
-index cdd75dd..7b8a7d4 100644
+index cdd75dd..fa1d081 100644
 --- a/src/drivers/pi/adapter/pi-provider.ts
 +++ b/src/drivers/pi/adapter/pi-provider.ts
-@@ -14,7 +14,7 @@ import { createPiCompletion } from "./pi-completion";
- import { launchPiProcess, type PiProcess } from "./pi-process";
- import { supportsLivePiTools } from "./pi-resources";
+@@ -16,3 +16,3 @@ import { supportsLivePiTools } from "./pi-resources";
  import { formatDeferredToolPrompt } from "../../../shell/tool-discovery";
 -import { inspectPiLaunch, piArguments, piEnvironment, piLaunchConfig, profileOverlaps, type PiLaunchConfig, type PiProviderOptions } from "./pi-launch";
 +import { inspectPiLaunch, piArguments, piEnvironment, piLaunchConfig, piRevision, profileOverlaps, type PiLaunchConfig, type PiProviderOptions } from "./pi-launch";
  export type { PiProviderOptions } from "./pi-launch";
- 
- type Result = Awaited<ReturnType<ProviderAdapter["start"]>["done"]>;
-@@ -575,7 +575,7 @@ class PiRun {
-       const browser = config.browserExtension && !restricted ? config.options.browsers?.ensure() ?? null : null;
-       const args = piArguments(config, { ...this.input, sessionId: "session" }, this.input.systemPrompt, browser);
+@@ -44,2 +44,22 @@ const object = (value: unknown): RecordValue => value !== null && typeof value =
+ const liveReplies = new Map<string, { owner: object; item: ProviderTranscriptItem }>();
++type Tool = Extract<ProviderTranscriptItem, { kind: 'tool' }>;
++const liveTools = new Map<string, { owner: object; calls: Map<number, { item: Tool; prefix: string }> }>();
++export function readPiLiveTools(input: { sessionDir: string; runId?: string }) {
++  const live = liveTools.get(input.sessionDir);
++  return live ? [...live.calls.values()].flatMap(({ item }) => item.id === input.runId ? [item] : []) : [];
++}
++
++// Never publish incomplete JSON. Expose only a command name or a bounded file path.
++function preview(tool: string, prefix: string, secrets: string[]) {
++  const field = tool === 'bash' ? 'command' : ['read', 'write', 'edit', 'ls', 'find', 'grep'].includes(tool) ? 'path' : null;
++  if (!field) return '{}';
++  const match = /^\s*\{\s*"(command|path)"\s*:\s*"([^"\\\r\n]*)/.exec(prefix);
++  if (!match || match[1] !== field) return '{}';
++  const value = field === 'command' ? match[2]!.match(/^[\w.-]+/)?.[0] : match[2];
++  if (!value || secrets.some(secret => secret && value.includes(secret))) return '{}';
++  for (const secret of secrets) {
++    for (let n = Math.min(value.length, secret.length - 1); n > 0; n--) if (value.endsWith(secret.slice(0, n))) return '{}';
++  }
++  return JSON.stringify({ [field]: providerText(value, secrets, 256) });
++}
+
+@@ -52,9 +72,19 @@ export async function readPiTranscript(input: { sessionDir: string; limit: numbe
+   const history = await piTranscript(input);
+-  const item = readPiLiveReply(input);
+-  if (!item) return history;
+-  let bytes = Buffer.byteLength(JSON.stringify(history)) + Buffer.byteLength(JSON.stringify(item)) + 1;
+-  while (history.length && (history.length >= input.limit || bytes > PI_TRANSCRIPT_MAX_BYTES)) {
+-    bytes -= Buffer.byteLength(JSON.stringify(history.shift())) + 1;
++  const reply = readPiLiveReply(input);
++  const calls = readPiLiveTools(input);
++  if (!reply && !calls.length) return history;
++  const pending = new Map(calls.map(item => [item.callId, item]));
++  const items = history.map(item => {
++    if (item.kind !== 'tool' && item.kind !== 'result') return item;
++    const call = pending.get(item.callId);
++    pending.delete(item.callId);
++    return call && item.kind === 'tool' && !item.toolPhase ? { ...item, toolPhase: call.toolPhase } : item;
++  });
++  if (reply) items.push(reply);
++  items.push(...pending.values());
++  let bytes = Buffer.byteLength(JSON.stringify(items));
++  while (items.length && (items.length > input.limit || bytes > PI_TRANSCRIPT_MAX_BYTES)) {
++    bytes -= Buffer.byteLength(JSON.stringify(items.shift())) + 1;
+   }
+-  return [...history, item];
++  return items;
+ }
+@@ -165,2 +195,3 @@ class PiRun {
+     this.settled = true;
++    this.clearLiveTools();
+     clearTimeout(this.subagentTimer);
+@@ -185,2 +216,3 @@ class PiRun {
+     this.clearLiveReply();
++    this.clearLiveTools();
+     void this.toolChannel?.close();
+@@ -390,2 +422,32 @@ class PiRun {
+   }
++  private readonly calls = new Map<number, { item: Tool; prefix: string }>();
++  private clearLiveTools() {
++    this.calls.clear();
++    if (liveTools.get(this.input.sessionDir)?.owner === this) liveTools.delete(this.input.sessionDir);
++  }
++  private updateLiveTool(update: RecordValue) {
++    const index = update.contentIndex;
++    if (this.inactive() || typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) return;
++    const content = object(update.partial).content;
++    const block = object(Array.isArray(content) ? content[index] : update.toolCall);
++    if (update.type === 'toolcall_start') {
++      const callId = update.id ?? block.id, tool = update.toolName ?? block.name;
++      if (typeof callId !== 'string' || !callId || callId.length > 200 || typeof tool !== 'string' || !/^[\w:.-]{1,100}$/.test(tool)) return;
++      if (this.calls.size >= 32) this.calls.delete(this.calls.keys().next().value!);
++      this.calls.set(index, { prefix: '', item: { kind: 'tool', id: this.input.runId, at: new Date().toISOString(),
++        callId, tool, args: '{}', partial: true, argumentChars: 0, toolPhase: 'generating' } });
++      liveTools.set(this.input.sessionDir, { owner: this, calls: this.calls });
++      this.events?.progress('thinking', tool);
++      return;
++    }
++    const call = this.calls.get(index);
++    if (!call || call.item.toolPhase !== 'generating') return;
++    if (update.type === 'toolcall_end') call.item = { ...call.item, toolPhase: 'ready' };
++    if (update.type !== 'toolcall_delta' || typeof update.delta !== 'string') return;
++    const delta = update.delta;
++    const prefix = call.prefix + delta.slice(0, 512 - call.prefix.length);
++    const args = prefix === call.prefix ? call.item.args : preview(call.item.tool, prefix, this.secrets);
++    call.prefix = prefix;
++    call.item = { ...call.item, args, argumentChars: (call.item.argumentChars ?? 0) + delta.length };
++  }
+   private updateLiveReply(event: RecordValue) {
+@@ -460,5 +522,17 @@ class PiRun {
+       case "compaction_start": case "summarization_retry_scheduled": this.sessionSettled = false; this.epoch++; break;
+-      case "message_start": if (object(event.message).role === "assistant") this.clearLiveReply(); break;
+-      case "message_update": this.updateLiveReply(event); break;
+-      case "auto_retry_start": this.clearLiveReply(); this.retrying = true; this.sessionSettled = false; this.epoch++; break;
++      case "message_start": if (object(event.message).role === "assistant") { this.clearLiveReply(); this.clearLiveTools(); } break;
++      case "message_update": {
++        const update = object(event.assistantMessageEvent);
++        if (String(update.type).startsWith('toolcall_')) this.updateLiveTool(update);
++        else this.updateLiveReply(event);
++        break;
++      }
++      case "tool_execution_start": case "tool_execution_end": {
++        for (const [index, call] of this.calls) if (call.item.callId === event.toolCallId) {
++          if (event.type === 'tool_execution_end') this.calls.delete(index);
++          else call.item = { ...call.item, toolPhase: 'executing' };
++        }
++        break;
++      }
++      case "auto_retry_start": this.clearLiveTools(); this.clearLiveReply(); this.retrying = true; this.sessionSettled = false; this.epoch++; break;
+       case "message_end": if (object(event.message).role === "assistant") this.clearLiveReply(); this.messageEnd(event.message); break;
+@@ -577,3 +651,3 @@ class PiRun {
        const liveTools = this.liveTools(config);
 -      const key = JSON.stringify([config.command, config.version, config.agentDir, config.options.configurationRevision,
 +      const key = JSON.stringify([piRevision(config, this.input.cwd), config.command, config.version, config.agentDir, config.options.configurationRevision,
          config.options.executionMode, browser, resolve(this.input.cwd), resolve(this.input.sessionDir), args, this.input.resources,
-         ...(liveTools ? [] : [Boolean(this.input.beforeAgentStart), this.toolDefinitions()])]);
-       if (this.input.tools?.length && !this.input.callTool) throw new Error("Pi Run tool callback is missing");
-@@ -680,7 +680,7 @@ class PiRun {
-     void call.then(() => this.toolCalls.delete(call));
-   }
+@@ -682,3 +756,3 @@ class PiRun {
    start(config: PiLaunchConfig) {
 -    this.secrets = [this.input.token, ...Object.entries(piEnvironment(config)).flatMap(([key, value]) => key.endsWith("API_KEY") && value ? [value] : [])];
 +    this.secrets = [this.input.token, ...Object.entries(piEnvironment(config)).flatMap(([key, value]) => (/API_KEY$|_PROXY$/i.test(key)) && value ? [value] : [])];
      const events = this.input.events;
-     if (events?.output) this.output = createOutput(events.output.bind(events), error =>
-       console.error(JSON.stringify({ component: "pi", event: "output_delivery_failed", error: this.redact(String(error)) })), () => this.secrets);
+diff --git a/src/drivers/pi/adapter/pi-transcript.ts b/src/drivers/pi/adapter/pi-transcript.ts
+index cdcc6e1..52303f9 100644
+--- a/src/drivers/pi/adapter/pi-transcript.ts
++++ b/src/drivers/pi/adapter/pi-transcript.ts
+@@ -43,3 +43,3 @@ async function filesIn(sessionDir: string, followFile?: string) {
+ type Block = { id?: string; type?: string; text?: string; name?: string; arguments?: unknown };
+-type Entry = { type?: string; timestamp?: string; message?: { role?: string; content?: (Block | null)[] | string; toolName?: string; toolCallId?: string; isError?: boolean; details?: unknown } };
++type Entry = { type?: string; timestamp?: string; message?: { stopReason?: string; role?: string; content?: (Block | null)[] | string; toolName?: string; toolCallId?: string; isError?: boolean; details?: unknown } };
+ type Redact = ReturnType<typeof transcriptRedactor>;
+@@ -74,3 +74,5 @@ function items(entry: Entry, messageId: string, redact: Redact): ProviderTranscr
+     if (block.type === "text" && block.text?.trim()) return [{ at, kind: "text", text: block.text, messageId }];
+-    if (block.type === "toolCall" && block.name) return [{ at, kind: "tool", tool: block.name, args: JSON.stringify(block.arguments ?? {}), messageId, ...(typeof block.id === "string" && block.id ? { callId: block.id } : {}) }];
++    if (block.type === "toolCall" && block.name) return [{ at, kind: "tool", tool: block.name,
++      ...(message.stopReason === 'aborted' || message.stopReason === 'error'
++        ? { toolPhase: 'interrupted' as const, args: '{}' } : { args: JSON.stringify(block.arguments ?? {}) }), messageId, ...(typeof block.id === "string" && block.id ? { callId: block.id } : {}) }];
+     return [];
 diff --git a/src/drivers/pi/index.ts b/src/drivers/pi/index.ts
-index bf19cbd..cecc992 100644
+index bf19cbd..5aa35d1 100644
 --- a/src/drivers/pi/index.ts
 +++ b/src/drivers/pi/index.ts
-@@ -7,9 +7,9 @@ import { piTranscriptPage } from "./adapter/pi-transcript";
- import { createPiToolProgress, mergePiSubagentCompletion, projectPiSubagents } from "./adapter/subagent-transcript";
- import type { SubagentProjection } from "../../../internal/contracts/src/steward/index";
+@@ -4,3 +4,3 @@ import { hostname, platform } from "node:os";
+ import { createPiSessions } from "./adapter/index";
+-import { createPiProvider, readPiLiveReply, type PiProviderOptions } from "./adapter/pi-provider";
++import { createPiProvider, readPiLiveReply, readPiLiveTools, type PiProviderOptions } from "./adapter/pi-provider";
+ import { piTranscriptPage } from "./adapter/pi-transcript";
+@@ -9,5 +9,5 @@ import type { SubagentProjection } from "../../../internal/contracts/src/steward
  import { findPiSessionFile } from "./adapter/pi-session-resume";
 -import { piModelCatalog } from "./adapter/pi-model-catalog";
 +import { readPiModelCatalog, piModelCatalogPage } from "./adapter/pi-model-catalog";
@@ -140,21 +250,13 @@ index bf19cbd..cecc992 100644
 -import { inspectPiLaunch, piLaunchConfig } from "./adapter/pi-launch";
 +import { inspectPiLaunch, piEnvironment, piLaunchConfig, piRevision } from "./adapter/pi-launch";
  import { modernPi } from "./adapter/pi-resources";
- import type { AgentDriver, LocalProviderDriver, RemoteOutcome, ToolResult } from "../../driver";
- import { digestOf, ProviderError } from "../../shell/operations";
-@@ -49,7 +49,8 @@ export function createPiDriver(remote?: RemotePi): LocalProviderDriver<PiProvide
- function createRemotePiDriver({ workspace, receipts, options }: RemotePi): AgentDriver {
-   const provider = createPiProvider(options);
+@@ -51,3 +51,4 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
    const sessions = createPiSessions();
 -  const config = piLaunchConfig(options);
 +  const minimal = () => ({ ...options, command: options.cleanCommand ?? options.command, userEnvironment: undefined, userPath: undefined });
 +  let catalog: { revision: string; expires: number; pending: ReturnType<typeof readPiModelCatalog> } | undefined;
    const contexts = new Set<string>();
-   return {
-     commandsVersion: 1,
-@@ -58,9 +59,30 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
-         hostname: hostname(), platform: platform(), workspaceRoot: workspace, beforeAgentStart: true };
-     },
+@@ -60,5 +61,26 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
      async restrictedConversationVersion(fresh = false) {
 +      const config = piLaunchConfig(minimal());
        return modernPi(config.version) && await inspectPiLaunch(config, !fresh, true) === null ? config.version : null;
@@ -182,34 +284,62 @@ index bf19cbd..cecc992 100644
 +      return piModelCatalogPage(await catalog.pending, cursor);
 +    },
      closeIdle: () => sessions.close(),
-     async stopIdle(id, launchId) {
-       if (await sessions.stopIdle(id)) return;
-@@ -75,7 +97,8 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
-         ? "Daemon restarted before Pi launched" : "Daemon restarted. Pi descendants are confirmed stopped; the previous turn outcome is unknown." };
-     },
+@@ -77,3 +99,4 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
      async startSession(run, emit, beforeLaunch, restriction) {
 -      if (restriction && (!modernPi(config.version) || restriction.piVersion !== config.version)) {
 +      const launchOptions = restriction ? minimal() : options;
 +      if (restriction && (!modernPi(restriction.piVersion) || restriction.piVersion !== (launchOptions.expectedVersion ?? "1.5.2"))) {
          throw new ProviderError("conflict", "Restricted Pi version changed");
-       }
-       if (contexts.has(run.contextKey)) {
-@@ -90,7 +113,7 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
-         const cwd = run.cwd ?? context.cwd;
-         const launcher = localProcessLauncher(receipts, run.operationId);
+@@ -92,3 +115,3 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
          let sessionId = run.sessionId;
 -        const backend = sessions.createProvider({ ...options,
 +        const backend = sessions.createProvider({ ...launchOptions,
            onSessionIdentified: id => { sessionId = id; }, onSessionReuse: beforeLaunch, launch: input => {
-           if (!input.args.includes("--session-dir")) return (options.launch ?? launchPiProcess)(input);
-           beforeLaunch();
+@@ -102,2 +125,25 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
+         let cursor = file ? await scanCompleteTranscript(sessionDir, file, seen) : undefined;
++        const previews = new Map<string, { at: number; chars: number; phase: string }>();
++        let previewTimer: ReturnType<typeof setTimeout> | undefined;
++        function mirrorArguments() {
++          const pending = new Set(previews.keys());
++          for (const { tool, at, args, argumentChars = 0, toolPhase, callId } of readPiLiveTools({ sessionDir, runId: run.operationId })) {
++            if (!callId || !toolPhase || toolPhase === 'interrupted') continue;
++            pending.delete(callId);
++            const prior = previews.get(callId), now = Date.now();
++            if (prior?.phase === toolPhase) {
++              if (argumentChars === prior.chars) continue;
++              if (prior.chars && now - prior.at < 150) {
++                previewTimer ??= setTimeout(() => { previewTimer = undefined; mirrorArguments(); }, 150);
++                continue;
++              }
++            }
++            emit({ kind: 'live_tool', callId, draft: { tool, at, args, argumentChars, toolPhase } });
++            previews.set(callId, { at: now, chars: argumentChars, phase: toolPhase });
++          }
++          for (const callId of pending) {
++            previews.delete(callId);
++            emit({ kind: 'live_tool', callId });
++          }
++        }
+         let partial = "";
+@@ -165,2 +211,4 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
+             async raw(event) {
++              if (event.type === 'message_update' || event.type === 'message_end' || event.type === 'tool_execution_start' || event.type === 'tool_execution_end' || event.type === 'auto_retry_start') mirrorArguments();
++              if (event.type === 'message_update' && String((event.assistantMessageEvent as { type?: string })?.type).startsWith('toolcall_')) return;
+               const callId = progress.receive(event);
+@@ -199,2 +247,3 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
+         }).finally(() => {
++          clearTimeout(previewTimer);
+           contexts.delete(run.contextKey);
 diff --git a/src/transport/remote-client.ts b/src/transport/remote-client.ts
-index 9d39ebc..f40ab93 100644
+index 9d39ebc..bfbfe88 100644
 --- a/src/transport/remote-client.ts
 +++ b/src/transport/remote-client.ts
-@@ -90,7 +90,17 @@ export function createRemoteClient(endpoint: string, token: string, transport =
-       for (const [name, value] of Object.entries(fileReadArgs.parse(args))) if (value !== undefined) query.set(name, String(value));
-       return fileReadResult.parse(await (await request(`file?${query}`)).json());
+@@ -38,3 +38,3 @@ export function createRemoteClient(endpoint: string, token: string, transport =
+         ...(path === "health" ? { "Chrona-Run-Commands": "1", "Chrona-Template": "1", "Chrona-Workspace": "1" } : {}),
+-        ...(path === "operations/start" || path === "operations/start-restricted" ? { "Chrona-Live-Tools": "1" } : {}) },
++        ...(path === "operations/start" || path === "operations/start-restricted" ? { "Chrona-Live-Tools": "1", "Chrona-Tool-Arguments": "1" } : {}) },
+       body: payload === undefined ? undefined : JSON.stringify(payload),
+@@ -92,3 +92,13 @@ export function createRemoteClient(endpoint: string, token: string, transport =
      },
 -    async models(cursor?: string) { return providerModelsV1.parse(await (await request(cursor ? `models?cursor=${encodeURIComponent(cursor)}` : "models")).json()); },
 +    async piDiagnostics() {
@@ -224,24 +354,30 @@ index 9d39ebc..f40ab93 100644
 +      return providerModelsV1.parse(await (await request(query.size ? "models?" + query : "models", undefined, { timeoutMs: 12_000 })).json());
 +    },
      async start(run: z.infer<typeof remoteRun>) {
-       return z.object({ operationId: z.literal(run.operationId) }).strict().parse(await (await request("operations/start", { run, digest: digestOf(run) })).json());
-     },
 diff --git a/src/transport/remote-daemon.ts b/src/transport/remote-daemon.ts
-index 312fe19..4cff718 100644
+index 312fe19..f07500f 100644
 --- a/src/transport/remote-daemon.ts
 +++ b/src/transport/remote-daemon.ts
-@@ -6,7 +6,7 @@ import { isAbsolute, relative, sep } from "node:path";
- import { hostname, platform } from "node:os";
- import type { DirectoryBrowser } from "./directories";
+@@ -8,3 +8,3 @@ import type { DirectoryBrowser } from "./directories";
  import { createWorktreeTool, inspectWorkspace, workspaceArgs, worktreeArgs } from "./workspace";
 -import { describePreviewPath, fileReadArgs, previewPathArgs, readBoundedFile, streamPreviewFile } from "./files";
 +import { describePreviewPath, openPreviewPath, fileReadArgs, previewPathArgs, readBoundedFile, streamPreviewFile } from "./files";
  import type { AgentDriver, AgentSession, RemoteEvent } from "../driver";
- import { createOperations, digestOf, ProviderError } from "../shell/operations";
- import { commandDirectory } from "../shell/commands";
-@@ -261,7 +261,20 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
-         }));
-         return Response.json(file.encoding === "utf8" ? redactTranscript(file, secrets) : file, { headers: { "cache-control": "no-store" } });
+@@ -132,2 +132,3 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
+     if (operations.claim(id, digest)) {
++      const argumentsLive = request.headers.get('Chrona-Tool-Arguments') === '1';
+       const liveTools = request.headers.get("Chrona-Live-Tools") === "1";
+@@ -135,2 +136,9 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
+         driver.startSession(approved, event => {
++          if (!argumentsLive) {
++            if (event.kind === 'live_tool' && event.draft) return;
++            if (event.kind === 'transcript_item' && event.item.kind === 'tool' && event.item.toolPhase) {
++              const { toolPhase, ...item } = event.item;
++              event = { ...event, item };
++            }
++          }
+           if (liveTools || event.kind !== "live_tool") record(id, event);
+@@ -263,3 +271,16 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
        }
 -      if (route === "GET /v1/models") return Response.json(redactTranscript(await driver.listModels(z.string().max(500).optional().parse(url.searchParams.get("cursor") ?? undefined)), secrets));
 +      if (route === "GET /v1/pi-diagnostics" && driver.piDiagnostics) return Response.json(redactTranscript(await driver.piDiagnostics(), secrets));
@@ -259,5 +395,15 @@ index 312fe19..4cff718 100644
 +        return Response.json(redactTranscript(await driver.listModels(z.string().max(500).optional().parse(url.searchParams.get("cursor") ?? undefined), cwd), secrets));
 +      }
        if (route === "POST /v1/operations/start") return await start(request);
-       if (route === "GET /v1/restricted-projects") return Response.json(await restrictedCapability());
-       if (route === "POST /v1/operations/start-restricted") return await start(request, true);
+diff --git a/src/transport/remote-protocol.ts b/src/transport/remote-protocol.ts
+index c3e71ff..8f104db 100644
+--- a/src/transport/remote-protocol.ts
++++ b/src/transport/remote-protocol.ts
+@@ -61,3 +61,6 @@ export const remoteEvent = z.discriminatedUnion("kind", [
+   z.object({ kind: z.literal("live_partial"), text: z.string(), thinking: z.literal(true).optional() }).strict(),
+-  z.object({ kind: z.literal("live_tool"), callId: z.string().min(1).max(128), output: z.string().max(24_000).optional(),
++  z.object({ kind: z.literal("live_tool"), callId: z.string().min(1).max(200),
++    draft: z.strictObject({ tool: z.string().max(100), at: z.string().max(50), args: z.string().max(2048),
++      argumentChars: z.number().int().nonnegative(), toolPhase: z.enum(['generating', 'ready', 'executing']) }).optional(),
++    output: z.string().max(24_000).optional(),
+     subagents: z.array(subagentProjectionSchema).max(300).optional() }).strict(),

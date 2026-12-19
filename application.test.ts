@@ -354,6 +354,7 @@ test("[REMOTE-006] [REMOTE-010] [REMOTE-011] the original operation recovers a l
   const frames = [
     { kind: "transcript_item", item: firstItem },
     { kind: "live_partial", text: "Streaming a response" },
+    { kind: 'live_tool', callId: 'source-batch', draft: { at, tool: 'tool_batch', args: '{}', argumentChars: 146442, toolPhase: 'generating' } },
     { kind: "tool_call", name: "m_fixture_list", callId: "original-tool", key: "original-tool-key", args: {} },
     { kind: "transcript_item", item: lastItem },
     { kind: "transcript_item", item: batchCall },
@@ -378,7 +379,7 @@ test("[REMOTE-006] [REMOTE-010] [REMOTE-011] the original operation recovers a l
       eventPages.push(after);
       const first = replayOldFrame ? 0 : after;
       replayOldFrame = false;
-      const data = frames.slice(first, settled ? frames.length : 3).map((event, index) => `data: ${JSON.stringify({ seq: first + index + 1, event })}\n\n`).join("");
+      const data = frames.slice(first, settled ? frames.length : 4).map((event, index) => `data: ${JSON.stringify({ seq: first + index + 1, event })}\n\n`).join("");
       if (!data) await Bun.sleep(30);
       return new Response(data, { headers: { "content-type": "text/event-stream" } });
     }
@@ -400,9 +401,10 @@ test("[REMOTE-006] [REMOTE-010] [REMOTE-011] the original operation recovers a l
     disconnect = false;
     expect(await delegated.promise).toEqual({ reference: tool.reference, key: "original-tool-key", args: {} });
     expect(startPayloads).toEqual([startPayloads[0], startPayloads[0]]);
-    const live = await handle("transcript", { ...history, limit: 2 });
+    const live = await handle("transcript", { ...history, limit: 3 });
     expect(live).toEqual([{ ...firstItem, id: `${operation.operationId}:1` },
-      expect.objectContaining({ id: operation.operationId, partial: true, text: "Streaming a response" })]);
+      expect.objectContaining({ id: operation.operationId, partial: true, text: "Streaming a response" }),
+      expect.objectContaining({ kind: 'tool', callId: 'source-batch', partial: true, argumentChars: 146442, toolPhase: 'generating' })]);
     expect(Array.isArray(live) && live[1]).not.toHaveProperty("messageId");
     expect(await handle("release", operation)).toEqual({ released: true });
     expect(fixture.requests).not.toContain(`${base}/release`);
@@ -419,13 +421,13 @@ test("[REMOTE-006] [REMOTE-010] [REMOTE-011] the original operation recovers a l
   const deadline = Date.now() + 2500;
   while (!(await handle("status", operation)).outcome && Date.now() < deadline) await Bun.sleep(25);
   expect(await handle("status", operation)).toEqual({ ...operation, failure: false, outcome });
-  expect(eventPages.filter(after => after === 3).length).toBeGreaterThanOrEqual(2);
+  expect(eventPages.filter(after => after === 4).length).toBeGreaterThanOrEqual(2);
   expect(startPayloads).toHaveLength(2);
   const expected = [
     { ...firstItem, id: `${operation.operationId}:1` },
-    { ...lastItem, id: `${operation.operationId}:4` },
-    { ...batchCall, id: `${operation.operationId}:5` },
-    { ...batchResult, id: `${operation.operationId}:6` },
+    { ...lastItem, id: `${operation.operationId}:5` },
+    { ...batchCall, id: `${operation.operationId}:6` },
+    { ...batchResult, id: `${operation.operationId}:7` },
   ];
   const paged = [];
   let cursor: string | undefined;

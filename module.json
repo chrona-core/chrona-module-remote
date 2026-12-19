@@ -672,6 +672,22 @@
                     "args": {
                       "type": "string"
                     },
+                    "partial": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "argumentChars": {
+                      "type": "integer"
+                    },
+                    "toolPhase": {
+                      "type": "string",
+                      "enum": [
+                        "generating",
+                        "ready",
+                        "executing",
+                        "interrupted"
+                      ]
+                    },
                     "output": {
                       "type": "string"
                     },
@@ -902,6 +918,22 @@
                         },
                         "args": {
                           "type": "string"
+                        },
+                        "partial": {
+                          "type": "boolean",
+                          "const": true
+                        },
+                        "argumentChars": {
+                          "type": "integer"
+                        },
+                        "toolPhase": {
+                          "type": "string",
+                          "enum": [
+                            "generating",
+                            "ready",
+                            "executing",
+                            "interrupted"
+                          ]
                         },
                         "output": {
                           "type": "string"

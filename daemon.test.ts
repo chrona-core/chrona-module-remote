@@ -94,6 +94,11 @@ for await (const line of input) {
       }
       if (c.message === 'tool-progress') {
         const toolCallId = 'call_progress', toolName = 'subagent', args = { agent: 'reviewer', task: 'Inspect fixture' };
+        emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', contentIndex: 0, id: toolCallId, toolName } });
+        emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_delta', contentIndex: 0, delta: '{"agent":"reviewer"' } });
+        await Bun.sleep(25);
+        emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_delta', contentIndex: 0, delta: '}' } });
+        await Bun.sleep(220);
         const save = message => appendFileSync(file, JSON.stringify({ type: 'message', timestamp: new Date().toISOString(), message }) + '\\n');
         const call = { role: 'assistant', content: [{ type: 'toolCall', id: toolCallId, name: toolName, arguments: args }] };
         save(call);
@@ -237,7 +242,7 @@ test("[REMOTE-024] [CHAT-080] [CHAT-086] [CHAT-087] [REMOTE-019] [PKIT-027] [REM
   let daemon = await launch();
   const start = (operationId: string, extra: Partial<RemoteRun> = {}, liveTools = false) => {
     const run: RemoteRun = { operationId, contextKey: "a".repeat(64), deadline: null, sessionId: null, prompt: "hello", systemPrompt: "", tools: [], ...extra };
-    return daemon.request("operations/start", { run, digest: digestOf(run) }, true, liveTools ? { "Chrona-Live-Tools": "1" } : undefined);
+    return daemon.request("operations/start", { run, digest: digestOf(run) }, true, liveTools ? { "Chrona-Live-Tools": "1", "Chrona-Tool-Arguments": "1" } : undefined);
   };
   const status = async (id: string) => {
     const response = await daemon.request(`operations/${id}/status`);
@@ -377,6 +382,8 @@ test("[REMOTE-024] [CHAT-080] [CHAT-086] [CHAT-087] [REMOTE-019] [PKIT-027] [REM
     ]);
     expect((await start("turn-progress", { cwd: project, prompt: "tool-progress" }, true)).status).toBe(200);
     const live = await until(async () => (await events("turn-progress")).find(event => event.kind === "live_tool" && event.output === "Working"));
+    expect(await events('turn-progress')).toContainEqual(expect.objectContaining({ kind: 'live_tool', callId: 'call_progress',
+      draft: expect.objectContaining({ toolPhase: 'generating', argumentChars: 20, args: '{}' }) }));
     expect(live).toMatchObject({ callId: "call_progress", subagents: [{ title: "reviewer", status: "running", summary: "Reading fixture", stepCount: 1 }] });
     expect((await status("turn-progress")).outcome).toBeNull();
     await writeFile(join(project, "finish-tool"), "");
