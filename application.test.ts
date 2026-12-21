@@ -112,7 +112,7 @@ test("[REMOTE-024] [REMOTE-001] [REMOTE-002] [REMOTE-004] application settings s
   const original = registrations.get(providerId)!;
   expect(original).toMatchObject({ name: "Fixture node · Pi", protocolVersion: 1, capabilities: remoteCapabilities,
     endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", inspect: "inspect" },
-    inspections: [...["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider", version: 1 })), { query: "preview", scope: "provider", version: 2 }],
+    inspections: [...["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider", version: 1 })), { query: "preview", scope: "provider", version: 2 }, { query: "preview", scope: "provider", version: 3 }],
     configuration: { tool: "settings" },
   });
   expect(original.configuration?.revision).toMatch(/^[0-9a-f]{64}$/);
@@ -715,6 +715,28 @@ test("[REMOTE-012] application routes inspections, uses public model pages and s
   await expect(handle("inspect", { ...route, query: "environment" })).rejects.toMatchObject({ code: "conflict" });
 });
 
+test('[REMOTE-013] v3 returns small text through the authenticated bridge and refuses a stale revision', async () => {
+  let stale = false;
+  await using fixture = await createFixture((request, url) => {
+    if (url.pathname === '/v1/health') return Response.json(daemonHealth);
+    if (url.pathname === '/v1/preview') return Response.json({kind:'text', path:'/a', name:'a', size:4, revision:'r1', mime:'text/plain'});
+    expect(url.pathname).toBe('/v1/preview/content');
+    expect(url.searchParams.get('revision')).toBe('r1');
+    expect(request.headers.get('range')).toBe('bytes=0-32767');
+    return stale ? Response.json({code:'conflict'}, {status:409}) : new Response('test', {status:206, headers:{'content-length':'4'}});
+  });
+  await fixture.handle('save-host', { ...host, endpoint: fixture.endpoint });
+  const open = async () => {
+    const token = 'a'.repeat(64);
+    const result = await fixture.handle('inspect', { providerId, configurationRevision: fixture.registrations.get(providerId)!.configuration!.revision,
+      query:'preview', version:3, args:{path:'/a',action:'stat',token} });
+    return fetch('http://127.0.0.1:' + result.data.port + '/file', {headers:{authorization:'Bearer ' + token}});
+  };
+  expect(await (await open()).json()).toMatchObject({text:'test',revision:'r1'});
+  stale = true;
+  expect((await open()).status).toBe(409);
+});
+
 test("[REMOTE-013] preview references read only the selected host and expire without falling back", async () => {
   const path = "/remote/file with spaces.txt";
   let revision = "preview-revision";
@@ -932,9 +954,12 @@ test("[CHAT-086] [CHAT-087] [REMOTE-019] Remote binds workspace and Chat-only wo
   expect(registered.inspections).toContainEqual(inspection);
   expect(f.registrations.get("remote-fixture-node-codex")?.inspections).not.toContainEqual(inspection);
   const query = { providerId, query: "workspace", version: 1, configurationRevision: registered.configuration?.revision, args: { action: "list", path: root } };
+  const bound = { ...query, version: 2, args: { ...query.args, locality: 'remote', hostId: host.slug } };
+  await expect(f.handle('inspect', { ...bound, args: { ...bound.args, hostId: 'other' } })).rejects.toThrow();
+  expect(await f.handle('inspect', bound)).toMatchObject({ version: 2, data: { truncated: false } });
   expect(await f.handle("inspect", query)).toEqual({ query: "workspace", version: 1, data: { entries: [{ name: "file.txt", kind: "file" }], truncated: false } });
   await expect(f.handle("inspect", { ...query, operationId: "other-run" })).rejects.toMatchObject({ code: "conflict" });
-  expect(inspected).toBe(1);
+  expect(inspected).toBe(2);
   for (const caller of [undefined, { kind: "kernel" }, { kind: "owner", module: "chat" }, { kind: "module", module: "other" }]) {
     await expect(f.handle("worktree", input, caller)).rejects.toMatchObject({ code: "forbidden" });
   }

@@ -47,10 +47,10 @@ function declaration(host: Host, driver: RemoteDriver, images: boolean, health?:
       liveTranscript: true, incrementalOutput: true, ...(driver === "pi" && { restrictedDelegation: true }), remote: true },
     endpoints: { health: "health", start: "start", status: "status", inject: "inject", abort: "abort", release: "release", transcript: "transcript", inspect: "inspect" },
     inspections: [...["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider" as const, version: 1 })),
-      { query: "preview", scope: "provider", version: 2 },
+      { query: "preview", scope: "provider", version: 2 }, { query: "preview", scope: "provider", version: 3 },
       ...(health?.templateVersion === 1 ? [{ query: 'template', scope: 'run' as const, version: 1 }] : []),
       ...(health?.commandsVersion === 1 ? [{ query: "commands", scope: "run" as const, version: 1 }] : []),
-      ...(health?.workspaceVersion === 1 ? [{ query: "workspace", scope: "provider" as const, version: 1 }] : [])],
+      ...(health?.workspaceVersion === 1 ? [1, 2].map(version => ({ query: "workspace", scope: "provider" as const, version })) : [])],
     configuration: { tool: "settings", revision: revision(host) },
   };
 }
@@ -466,20 +466,23 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     }
     const driver = driverFor(input.providerId);
     const host = findHost(input.providerId);
-    if (input.version !== 1 && !(input.query === "preview" && input.version === 2) ||
+    if (input.version !== 1 && !(input.query === "preview" && [2, 3].includes(input.version)) && !(input.query === "workspace" && input.version === 2) ||
         input.operationId || !host?.enabled || host.removed || revision(host) !== input.configurationRevision ||
         driver === "codex" && !hosts.hasCodex(host.slug)) {
       throw new ProviderError("conflict", "Remote provider configuration changed or is unavailable");
     }
     if (input.query === "workspace" && driver === "pi") {
-      const args = workspaceArgs.parse(input.args);
+      const { locality, hostId, ...target } = input.args;
+      if (input.version === 2 && (locality !== 'remote' || hostId !== host.slug || target.action !== 'list'))
+        throw new ProviderError('conflict', 'Workspace host changed');
+      const args = workspaceArgs.parse(input.version === 2 ? target : input.args);
       const { remote } = await client(host);
       const data = await remote.workspace(args);
       const current = findHost(input.providerId);
       if (!current?.enabled || current.removed || revision(current) !== input.configurationRevision) {
         throw new ProviderError("conflict", "Remote provider configuration changed");
       }
-      return { query: input.query, version: 1, data };
+      return { query: input.query, version: input.version, data };
     }
     if (input.query === "environment") {
       z.strictObject({}).parse(input.args);
@@ -496,7 +499,17 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     if (input.query === "preview") {
       const data = await previews.inspect(input.version, input.args, async (args, signal) => {
         const { remote } = await client(host, driver);
-        return remote.preview(args, signal);
+        const response = await remote.preview(args, signal);
+        if (input.version !== 3 || args.action !== 'stat' || !response.ok) return response;
+        const entry = await response.json();
+        if (entry.kind !== 'text' || !entry.revision || !(entry.size > 0 && entry.size <= 32768)) return Response.json(entry);
+        const content = await remote.preview({ ...args, action: 'content', revision: entry.revision, range: 'bytes=0-32767' }, signal);
+        if (!content.ok) return content;
+        if (Number(content.headers.get('content-length')) !== entry.size) {
+          await content.body?.cancel();
+          return Response.json({code:'conflict'}, {status:409});
+        }
+        return Response.json({ ...entry, text: await content.text() });
       });
       return { query: input.query, version: input.version, data };
     }
