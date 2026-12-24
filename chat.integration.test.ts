@@ -16,9 +16,10 @@ test("Chat through the built remote module supports multiple hosts, confirmation
   const liveIds = new Set<string>();
   const channels: ReturnType<typeof createProviderChannel>[] = [];
   try {
-    const chat = await db.module.create({ data: { workspaceId, name: "chat", status: "active", activeHash: "fixture" } });
-    const chatManifest = moduleManifestSchema.parse(await Bun.file(join(import.meta.dir, "../chrona-module-chat/module.json")).json());
-    const mind = await db.module.create({ data: { workspaceId, name: "mind", status: "active", activeHash: "fixture" } });
+    const chat = await db.module.create({ data: { workspaceId, name: "chat", status: "paused" } });
+    const { name, version, entry, provides, tools, uses } = await Bun.file(join(import.meta.dir, "../release/chat/module.json")).json();
+    const chatManifest = moduleManifestSchema.parse({ manifestVersion: 1, name, version, entry, provides, tools, uses: uses.filter((name: string) => name !== "web.page-set"), keepAlive: true });
+    const mind = await db.module.create({ data: { workspaceId, name: "mind", status: "paused" } });
     await installTestModuleVersion(ports, mind, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: mind.name, entry: "index.ts", keepAlive: true,
       beforeAgentStart: { tool: "before-agent-start", scope: "conversation" }, tools: [{ name: "before-agent-start", description: "Fixture hook",
         readOnly: true, visibility: ["kernel"], parameters: { type: "object", properties: { conversationId: { type: "string" }, messageId: { type: "string" },
@@ -26,7 +27,7 @@ test("Chat through the built remote module supports multiple hosts, confirmation
     "mind", 'import { on } from "chrona"; on("tool", event => ({ result: { reference: event.args.text } }));');
     const chatHash = await installTestModuleVersion(ports, chat, chatManifest, "chat-hook-scope",
       `import { on } from "chrona"; on("tool", () => ({ result: { contextModuleId: ${JSON.stringify(mind.id)}, epoch: "fixture", scopeRevision: 1 } }));`);
-    const echo = await db.module.create({ data: { workspaceId, name: "remote-echo", status: "active", activeHash: "fixture" } });
+    const echo = await db.module.create({ data: { workspaceId, name: "remote-echo", status: "paused" } });
     await installTestModuleVersion(ports, echo, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: echo.name, entry: "index.ts", keepAlive: true,
       tools: [{ name: "say", description: "Echo a test value", policy: "ask", visibility: ["modules"], parameters: { type: "object", properties: { value: { type: "string" }, token: { type: "string" } }, required: ["value", "token"] }, output: {} }] }), "echo",
     `import { on, ModelError } from "chrona"; on("tool", event => { if (event.args.token === "bad") throw new ModelError("invalid", "validation error: invalid token cursor"); return { result: { value: event.args.token === "page-2" ? "pong" : "invalid cursor" } }; });`);
@@ -39,8 +40,7 @@ test("Chat through the built remote module supports multiple hosts, confirmation
     await callSync(ports, owner, { moduleId: remote.id, tool: "settings" }, { action: "delete-item", collection: "hosts", itemKey: missingHost.slug });
     const removed = (await callSync(ports, origin, "agent.providers", {})).output as { items: { id: string; available: boolean; inspections?: { query: string }[] }[] };
     const removedProvider = removed.items.find(({ id }) => id === "remote-missing-pi");
-    expect(removedProvider?.available).toBe(false);
-    expect(removedProvider?.inspections?.some(({ query }) => query === "directories") ?? false).toBe(false);
+    expect(removedProvider).toBeUndefined();
     const offlineProvider = removed.items.find(({ id }) => id === "remote-offline-pi");
     expect(offlineProvider?.available).toBe(false);
     expect(offlineProvider?.inspections).toContainEqual({ query: "directories", scope: "provider", version: 1 });

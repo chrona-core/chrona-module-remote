@@ -2,10 +2,10 @@ import type { Database } from 'bun:sqlite';
 import { digestOf, ProviderError } from '@chrona-org/provider-kit/shell/operations';
 import { command, policy, report, sha, type Command, type Report } from './maintenance';
 import { revision, type Host } from './hosts-config';
-import release from './daemon-release.json';
+import { daemon as release, platform, arch } from './daemon-release';
 
 export const target = sha.parse(release.sha256);
-const compatible = (node: Report) => node.platform === release.platform && node.arch === release.arch;
+const compatible = (node: Report) => node.platform === platform && node.arch === arch;
 const short = (hash: string) => hash.slice(0, 12);
 const labels = { waiting: '等待空闲', cancelled: '已取消', verified: '已核验', reverted: '验证失败，已恢复', failed: '准备失败，请检查官方版本、网络或磁盘' };
 type Row = { policy: string; request: string | null; blocked: string | null };

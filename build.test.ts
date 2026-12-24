@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { buildProcessHelper } from "@chrona-org/provider-kit/process/build-helper";
 
 const linux = process.platform === "linux";
-const buildScript = join(import.meta.dir, "build.ts");
+const buildScript = join(import.meta.dir, "release-daemon.ts");
 const buildProbe = (script: string, outdir: string, env: Record<string, string>) => Bun.spawnSync([
   process.execPath, "--no-env-file", "-e", `import { buildDaemon } from ${JSON.stringify(script)}; await buildDaemon(${JSON.stringify(outdir)});`,
 ], { env });

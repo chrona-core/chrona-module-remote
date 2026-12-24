@@ -6,6 +6,7 @@
     "jsx": "react-jsx",
     "strict": true,
     "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
     "noEmit": true,
     "types": [
       "bun"
@@ -25,8 +26,6 @@
   ],
   "exclude": [
     "dist",
-    "index.ts",
-    "test-entry.ts",
     "chat.integration.test.ts",
     "**/*.test.ts",
     "**/*.fixture.ts",

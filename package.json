@@ -19,7 +19,7 @@
     "typescript": "^5.9.3"
   },
   "scripts": {
-    "build": "bun run build.ts",
+    "release:daemon": "bun run release-daemon.ts",
     "test": "bun test",
     "test:browser": "bun --bun playwright test",
     "typecheck": "tsc --noEmit"

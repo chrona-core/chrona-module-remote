@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { moduleManifestSchema } from "../../Chrona/packages/contracts/src/steward";
 import { createScriptSandbox } from "../../Chrona/packages/host/src/runtime/script-sandbox";
-import { createModulePackages } from "../../Chrona/packages/host/src/packages/module-packages";
+import { selectTestVersion } from "../../Chrona/packages/kernel/src/__testing__/module-release-test-fixture";
 import { testDb } from "../../Chrona/packages/kernel/src/__testing__/test-db";
 import { snapshotModuleMaterial, storeVersionMaterial } from "../../Chrona/packages/kernel/src/modules/module-artifacts";
 import { moduleSupervisor } from "../../Chrona/packages/kernel/src/modules/module-supervisor";
@@ -28,12 +28,14 @@ export async function installPackaged(ports: StewardPorts, workspaceId: string, 
   const directory = await realpath(moduleDirectory);
   const manifest = moduleManifestSchema.parse(await Bun.file(join(directory, "module.json")).json());
   const hash = await storeVersionMaterial(join(ports.dataDir, "platform"), await snapshotModuleMaterial(dirname(directory), basename(directory)));
-  const module = await ports.db.module.create({ data: { workspaceId, name: manifest.name, status: "active", activeHash: hash } });
+  const module = await ports.db.module.create({ data: { workspaceId, name: manifest.name, status: "paused", dataSchema: manifest.data.schema } });
   await ports.db.moduleVersion.create({ data: { moduleId: module.id, hash, manifest, source: "user", status: "approved", intent: {}, report: {} } });
-  return module;
+  await cp(directory, join(ports.dataDir, "platform/store", hash), { recursive: true });
+  await selectTestVersion(ports, module.id, hash);
+  return ports.db.module.findUniqueOrThrow({ where: { id: module.id } });
 }
 
-export async function startRemoteChatFixture({ browser = false } = {}) {
+export async function startRemoteChatFixture() {
   registerSystemModules();
   await using cleanup = new AsyncDisposableStack();
   const dataDir = await mkdtemp(join(tmpdir(), "chrona-remote-chat-test-"));
@@ -121,21 +123,14 @@ export async function startRemoteChatFixture({ browser = false } = {}) {
   } });
   cleanup.defer(() => http.stop(true));
   const sandbox = createScriptSandbox({ dataDir });
-  const packages = createModulePackages({ dataDir });
   const ports: StewardPorts = { db, dataDir, sandbox: { ...sandbox.health, startModule: sandbox.startModule }, now: () => new Date(), publicUrl: null,
     secrets: async () => ({ online: token, offline: token }),
-    packages: browser ? { ...packages, async install(input) {
-      const manifest = await Bun.file(join(input.dir, "module.json")).json();
-      if (manifest.name === "remote") return packages.install(input);
-      // The packaged Web runtime and Chat entry do not load external npm modules.
-      await mkdir(join(input.dir, "node_modules"));
-      return { errors: [], installed: { npm: true, python: false, packages: {} } };
-    } } : packages };
+  };
   cleanup.defer(() => moduleSupervisor(ports).stop());
   cleanup.defer(() => {
     for (const receipt of finished.values()) receipt.resolve({ outcome: "failed", sessionId: null, error: null });
   });
-  const remote = await installPackaged(ports, workspaceId, join(import.meta.dir, "../dist/module"));
+  const remote = await installPackaged(ports, workspaceId, join(import.meta.dir, "../../release/remote"));
   const resources = cleanup.move();
   return {
     db, dataDir, workspaceId, projectPath, ports, remote, http, finished, hookOutputs, offlineStatusRequests,

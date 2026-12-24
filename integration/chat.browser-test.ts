@@ -27,10 +27,10 @@ test("[REMOTE-004] [REMOTE-012] registered Chat uses a remote project and preser
   await page.addInitScript(() => {
     if (!localStorage.getItem("chrona.web.language")) localStorage.setItem("chrona.web.language", "en");
   });
-  await using fixture = await startRemoteChatFixture({ browser: true });
+  await using fixture = await startRemoteChatFixture();
   const { ports, workspaceId, remote, http, projectPath } = fixture;
-  const web = await installPackaged(ports, workspaceId, join(import.meta.dir, "../../chrona-module-web"));
-  const chat = await installPackaged(ports, workspaceId, join(import.meta.dir, "../../chrona-module-chat"));
+  const web = await installPackaged(ports, workspaceId, join(import.meta.dir, "../../release/web"));
+  const chat = await installPackaged(ports, workspaceId, join(import.meta.dir, "../../release/chat"));
   const configuration = join(ports.dataDir, "platform", "data", web.id);
   const apiKey = "remote-browser-fixture-key";
   const password = "remote-fixture-password";

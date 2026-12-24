@@ -1,6 +1,6 @@
 # Chrona Remote
 
-Registers Pi and optional Codex providers running on remote hosts with Chrona. The build produces the module and a standalone Bun daemon used on the remote host.
+Registers Pi and optional Codex providers running on remote hosts with Chrona. The package includes a separately released Bun daemon. Host records, update state and run receipts use the private `provider` data tree. Tokens come from `remote_provider_tokens`.
 
 ## Pi launch configuration
 
@@ -13,16 +13,14 @@ Use a stable absolute path for `--pi`. New processes follow profile symlinks. Ke
 
 Test the connection in Remote settings to see the installed version, delegation compatibility, default model and missing tools. The bundled Bun patch carries the matching Provider Kit changes until a package upgrade.
 
-Builds resolve the locked `@chrona-org` packages through an npm-compatible registry. Type checking uses the Chrona SDK declarations under `.chrona/chrona/`, which Author provides in exported workspaces.
+Prepare the frozen dependencies and build the application with Chrona. The locked provider kit supplies the daemon sources and Pi extension.
 
 ```sh
-bun install --frozen-lockfile
-bun run typecheck
-bun run build
-bun test daemon.test.ts
+chrona package prepare . --cache ../build-cache
+chrona package build . ../release/remote --cache ../build-cache
 ```
 
-The generated module material and `daemon.js` are under `dist/module/` by default. Run `bun run build --release` to generate the root Git release material, including editable source, dependencies and the build recipe.
+Run `bun run typecheck` and `bun test` with the locked development dependencies and the independent packages under `../release/`.
 
 ### Linux daemon builds
 
@@ -48,7 +46,7 @@ Remote settings support manual updates by default, reminders in settings, and au
 
 The daemon blocks new launches after staging and waits for outstanding operations on both drivers and in-flight calls. Cancel a queued change before cutover if an operation cannot settle. The candidate has 120 seconds to pass health checks and registration with Remote. Failure, missing confirmation or an interrupted trial restores the last confirmed version. Explicit rollback targets the previous verified file. Failed, cancelled and rolled-back targets require manual retry or a new release. The last 12 events are retained locally, with the most recent four visible in settings. Releases and session data are retained. No updater endpoint accepts a download URL, executable, launch arguments or shell commands.
 
-When preparing a release, build with `bun run build --release` and ship the matching `daemon-release.json`. Store rebuilds with CHRONA_BUILD_SOURCE_COMMIT preserve this published digest even when the build host uses a different native guardian.
+For a new daemon release, run `bun run release:daemon` with the frozen dependencies. Ship `daemon.js` and `daemon-release.ts` together. The application build uses that exact release and builds the launcher and its preparation tool from source.
 
 ### macOS daemon builds
 

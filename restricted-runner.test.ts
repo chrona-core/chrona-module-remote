@@ -5,11 +5,9 @@ import { join } from "node:path";
 import { agentProviderRegisterInput } from "@chrona-org/provider-kit/contracts";
 import { toolSchemas } from "../chrona-module-pi/schema";
 import { createPiApplication } from "../chrona-module-pi/application";
-import { buildPiApplication } from "../chrona-module-pi/build";
 import { createPiSessions } from "@chrona-org/provider-kit/drivers/pi/adapter/pi-provider";
 import { digestOf, remoteStatus } from "@chrona-org/provider-kit";
 import { createRemoteApplication } from "./application";
-import { buildDaemon } from "./build";
 
 const pi = process.env.CHRONA_TEST_NATIVE_PI;
 const localStatus = toolSchemas.status[1];
@@ -74,8 +72,7 @@ export default pi => {
     writeFileSync(${JSON.stringify(join(root, 'wrapper-env'))}, JSON.stringify([process.env.XDG_RUNTIME_DIR, !!process.env.SSH_AUTH_SOCK, !!process.env.CHRONA_REMOTE_TOKEN]));
   }`);
   await writeFile(wrapper, '#!/bin/sh\nexec "' + pi + '" --extension "' + injected + '" "$@"\n', { mode: 0o700 });
-  const localBuild = join(root, "local-build"), daemonBuild = join(root, "daemon-build");
-  await Promise.all([buildPiApplication(localBuild, join(import.meta.dir, "../chrona-module-pi")), buildDaemon(daemonBuild)]);
+  const localBuild = join(import.meta.dir, "../release/pi"), daemonBuild = join(import.meta.dir, "../release/remote");
   const daemon = Bun.spawn([process.execPath, join(daemonBuild, "daemon.js"), "--listen", "127.0.0.1:0", "--workspace", workspace,
     "--restrict-workspace", "--pi-profile", profile, "--pi", wrapper, "--pi-version", "1.5.2"], {
     env: { PATH: process.env.PATH, HOME: root, CHRONA_REMOTE_TOKEN: token, CHRONA_PI_VERSION_FILE: pin, CHRONA_PI_CLEAN: pi!,

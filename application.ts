@@ -11,6 +11,7 @@ import {
 } from "@chrona-org/provider-kit";
 import { directoryArgs, driverLabels, fileReadArgs, operationId as operationIdSchema, restrictedRun, type RemoteDriver } from "@chrona-org/provider-kit/transport/remote-protocol";
 import { attachPiSubagents } from "@chrona-org/provider-kit/drivers/pi/adapter/subagent-transcript";
+import { piSessionCommands } from '@chrona-org/provider-kit/drivers/pi/adapter/pi-provider';
 import { createPreviewBridge } from "@chrona-org/provider-kit/transport/preview-bridge";
 import { requireChatWorktreeCaller, workspaceArgs, type WorktreeArgs } from "@chrona-org/provider-kit/transport/workspace";
 import { createUpdates } from './updates';
@@ -49,6 +50,7 @@ function declaration(host: Host, driver: RemoteDriver, images: boolean, health?:
     inspections: [...["models", "environment", "directories", "file", "preview"].map(query => ({ query, scope: "provider" as const, version: 1 })),
       { query: "preview", scope: "provider", version: 2 }, { query: "preview", scope: "provider", version: 3 },
       ...(health?.templateVersion === 1 ? [{ query: 'template', scope: 'run' as const, version: 1 }] : []),
+      ...(driver === 'pi' && health?.sessionVersion === 1 ? [{ query: 'commands', version: 2, scope: 'provider' as const }] : []),
       ...(health?.commandsVersion === 1 ? [{ query: "commands", scope: "run" as const, version: 1 }] : []),
       ...(health?.workspaceVersion === 1 ? [1, 2].map(version => ({ query: "workspace", scope: "provider" as const, version })) : [])],
     configuration: { tool: "settings", revision: revision(host) },
@@ -60,15 +62,9 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   mkdirSync(data, { recursive: true, mode: 0o700 });
   const db = new Database(join(data, "operations.sqlite"), { create: true, strict: true });
   db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 3000;" +
-    "CREATE TABLE IF NOT EXISTS runs (operationId TEXT PRIMARY KEY, slug TEXT NOT NULL, endpoint TEXT NOT NULL, directory TEXT NOT NULL, digest TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, dispatched INTEGER NOT NULL DEFAULT 0, restricted INTEGER NOT NULL DEFAULT 0, stopping INTEGER NOT NULL DEFAULT 0, outcome TEXT);" +
+    "CREATE TABLE IF NOT EXISTS runs (operationId TEXT PRIMARY KEY, slug TEXT NOT NULL, endpoint TEXT NOT NULL, directory TEXT NOT NULL, digest TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, dispatched INTEGER NOT NULL DEFAULT 0, restricted INTEGER NOT NULL DEFAULT 0, driver TEXT NOT NULL, stopping INTEGER NOT NULL DEFAULT 0, outcome TEXT);" +
     "CREATE TABLE IF NOT EXISTS worktree_requests (id TEXT PRIMARY KEY, digest TEXT NOT NULL);" +
     "CREATE TABLE IF NOT EXISTS pending_tools (operationId TEXT NOT NULL, callId TEXT NOT NULL, event TEXT NOT NULL, result TEXT, PRIMARY KEY(operationId, callId));");
-  const columns = db.query<{ name: string }, []>("PRAGMA table_info(runs)").all();
-  // Older unsettled rows may already have been delivered.
-  if (!columns.some(column => column.name === "dispatched")) db.exec("ALTER TABLE runs ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 1");
-  if (!columns.some(column => column.name === "stopping")) db.exec("ALTER TABLE runs ADD COLUMN stopping INTEGER NOT NULL DEFAULT 0");
-  if (!columns.some(column => column.name === "restricted")) db.exec("ALTER TABLE runs ADD COLUMN restricted INTEGER NOT NULL DEFAULT 0");
-  if (!columns.some(column => column.name === "driver")) db.exec("ALTER TABLE runs ADD COLUMN driver TEXT NOT NULL DEFAULT 'pi'");
   const find = db.query<Operation, [string]>("SELECT * FROM runs WHERE operationId = ?");
   const active = db.query<{ slug: string }, [string]>("SELECT slug FROM runs WHERE slug = ? AND outcome IS NULL LIMIT 1");
   const open = db.query<Operation, []>("SELECT * FROM runs WHERE outcome IS NULL");
@@ -151,7 +147,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     if (!host || host.removed || !host.enabled && !checkDisabled) return unavailable("Remote host is disabled or removed", driver);
     try {
       const { remote, token } = await client(host, driver);
-      const { hostname: _host, platform: _os, workspaceRoot: _root, drivers, beforeAgentStart: _hook, templateVersion: _template, commandsVersion: _commands, workspaceVersion: _workspace, ...result } = await remote.health();
+      const { hostname: _host, platform: _os, workspaceRoot: _root, drivers, beforeAgentStart: _hook, templateVersion: _template, commandsVersion: _commands, sessionVersion: _session, workspaceVersion: _workspace, ...result } = await remote.health();
       if (drivers && !drivers.some(entry => entry.driver === driver && entry.available)) {
         return unavailable(result.error ?? `${driverLabels[driver]} is unavailable on the remote host`, driver);
       }
@@ -286,6 +282,9 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
                 await remote.startRestricted(binding.run, { ...capability, ...binding.restriction });
               } else {
                 const health = await remote.health().catch(error => { log("hook_capability_unavailable", error); return null; });
+                if (binding.run.providerOptions?.command !== undefined && (row.driver !== 'pi' || health?.sessionVersion !== 1)) {
+                  throw new ProviderError('invalid', 'Remote session commands are unavailable');
+                }
                 if (binding.run.images?.length && !acceptsImages(health, row.driver)) {
                   throw new ProviderError("invalid", "The remote driver does not support image input");
                 }
@@ -333,7 +332,10 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
           }
           for (const { seq, event } of frames) {
             if (stopping.signal.aborted) return;
-            if (event.kind === "transcript_item") {
+            if (event.kind === 'session') {
+              if (binding) await bridge.event(binding.callbacks, { kind: 'session', value: redactTranscript(event.value, [token]) });
+              checkpoint.run(seq, null, null, id);
+            } else if (event.kind === "transcript_item") {
               const store = openTranscriptStore(row.directory, [token]);
               try { store.append(id, seq, event.item); }
               finally { store.close(); }
@@ -466,6 +468,10 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     }
     const driver = driverFor(input.providerId);
     const host = findHost(input.providerId);
+    if (input.query === 'commands' && input.version === 2 && !input.operationId && driver === 'pi' && host?.enabled && !host.removed &&
+        revision(host) === input.configurationRevision && (await (await client(host)).remote.health()).sessionVersion === 1) {
+      return { query: input.query, version: 2, data: { commands: piSessionCommands } };
+    }
     if (input.version !== 1 && !(input.query === "preview" && [2, 3].includes(input.version)) && !(input.query === "workspace" && input.version === 2) ||
         input.operationId || !host?.enabled || host.removed || revision(host) !== input.configurationRevision ||
         driver === "codex" && !hosts.hasCodex(host.slug)) {

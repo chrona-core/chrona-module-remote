@@ -6,9 +6,6 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildProcessHelper } from "@chrona-org/provider-kit/process/build-helper";
 import { requireSupervisedStop, spawnSupervised } from "@chrona-org/provider-kit/process";
-import { providerManifest } from "@chrona-org/provider-kit/shell/manifest";
-import { stageModuleMaterial } from "@chrona-org/provider-kit/shell/module-material";
-import { endpoints, transcriptManifestOutput } from "./schema";
 
 const posixSourcePath = fileURLToPath(import.meta.resolve("@chrona-org/provider-kit/process/native/posix"));
 const processDir = dirname(dirname(posixSourcePath));
@@ -101,41 +98,11 @@ export async function buildDaemon(outdir: string) {
   }
 }
 
-export async function buildModule(output: string) {
-  const outdir = resolve(output);
-  await buildDaemon(outdir);
-  const launcher = await Bun.build({ entrypoints: [join(import.meta.dir, 'launcher-cli.ts')], target: 'bun', outdir, naming: 'launcher.js', minify: true });
-  if (!launcher.success) throw new AggregateError(launcher.logs, 'Launcher build failed');
-  if (outdir === import.meta.dir && !process.env.CHRONA_BUILD_SOURCE_COMMIT) {
-    const sha256 = createHash('sha256').update(await readFile(join(outdir, 'daemon.js'))).digest('hex');
-    await writeFile(join(outdir, 'daemon-release.json'), JSON.stringify({ sha256, platform: process.platform, arch: process.arch }) + '\n');
-  }
-  const base = providerManifest({ name: "remote", description: "Remote Pi and Codex providers for Chrona Chat", entry: "index.ts", tests: ["test-entry.ts"],
-    keepAlive: true, activated: true, uses: ["agent.register", "agent.prune", "runtime-callback.event", "runtime-callback.before-agent-start", "tool-delegation.invoke", "secrets.get"],
-    effects: ["network"], data: { schema: 1 }, secrets: ["remote_provider_tokens"] }, {
-    ...endpoints, transcript: { ...endpoints.transcript, output: transcriptManifestOutput },
-  });
-  const manifest = { manifestVersion: 1, version: "0.1.0", provides: { provider: "1.0.0" }, requires: { "kernel.agent": "^1.1.0" },
-    ...base, tools: base.tools.map(tool => tool.visibility.includes("kernel") || tool.visibility.includes("modules")
-      ? { ...tool, contract: "provider" } : tool) };
-  if (!process.env.CHRONA_BUILD_SOURCE_COMMIT) {
-    await writeFile(join(outdir, "module.json"), JSON.stringify(manifest, null, 2) + "\n");
-  }
-  const runtime = await Bun.build({ entrypoints: [join(import.meta.dir, "runtime.ts"), join(import.meta.dir, "material-test.ts")],
-    outdir, target: "bun", external: ["chrona"], minify: true });
-  if (!runtime.success) throw new AggregateError(runtime.logs, "Remote module build failed");
-  const licenses = await Promise.all(["@chrona-org/provider-kit/contracts/LICENSE", "@chrona-org/provider-kit/LICENSE"].map(path =>
-    readFile(fileURLToPath(import.meta.resolve(path)), "utf8")));
-  await writeFile(join(outdir, "THIRD-PARTY-NOTICES.txt"), licenses.join("\n"));
-  await stageModuleMaterial(outdir, { sourceDirectory: import.meta.dir,
-    source: ["LICENSE", "README.md", "application.ts", "build.ts", "bun.lock", "daemon-cli.ts", "daemon-maintenance.ts", "daemon-release.json", "docs/behavior-spec.md",
-      "launcher-cli.ts", "launcher.ts", "maintenance.ts", "prepare-launcher.ts", "updates.ts",
-      "hosts-config.ts", "index.ts", "material-test.ts", "meta.json", "module.json", "package.json", "patches/provider-kit-0.3.1.patch", "runtime.ts",
-      "schema.ts", "test-entry.ts", "tsconfig.json"],
-    artifacts: ["runtime.js", "material-test.js", "daemon.js", "launcher.js", "THIRD-PARTY-NOTICES.txt"],
-    build: { commands: ["bun run build --release"], toolchain: `Bun ${Bun.version}`, target: "bun" } });
-}
-
 if (import.meta.main) {
-  await buildModule(process.argv[2] === "--release" ? import.meta.dir : process.argv[2] ?? join(import.meta.dir, "dist/module"));
+  await buildDaemon(import.meta.dir);
+  const sha256 = createHash('sha256').update(await readFile(join(import.meta.dir, 'daemon.js'))).digest('hex');
+  await writeFile(join(import.meta.dir, 'daemon-release.ts'),
+    'export const daemon = ' + JSON.stringify({ path: 'daemon.js', sha256 }) + ';\n' +
+    'export const platform = ' + JSON.stringify(process.platform) + ';\n' +
+    'export const arch = ' + JSON.stringify(process.arch) + ';\n');
 }

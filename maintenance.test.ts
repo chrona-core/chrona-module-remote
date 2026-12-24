@@ -13,12 +13,13 @@ import { type Intent } from './maintenance';
 
 const token = 'isolated-maintenance-fixture';
 const host = { slug: 'test', name: 'Test', endpoint: 'http://127.0.0.1', enabled: true, removed: false };
+const material = join(import.meta.dir, '../release/remote');
 const previous = Buffer.from('test release');
 const from = checksum(previous);
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'chrona-maintenance-'));
   const db = new Database(':memory:');
-  const candidate = await readFile(join(import.meta.dir, 'daemon.js'));
+  const candidate = await readFile(join(material, 'daemon.js'));
   expect(checksum(candidate)).toBe(target);
   stage(root, from, previous);
   save(root, { current: from, history: [] });
@@ -129,15 +130,15 @@ test('[REMOTE-023] one-time migration preserves launch arguments and refuses to 
   const args = '--workspace /work --pi /bin/pi --listen 127.0.0.1:7821';
   const config = '[Service]\nExecStart=\nExecStart=/usr/bin/bun /old/releases/abc/daemon.js ' + args + '\n';
   await writeFile(override, config);
-  await prepareLauncher(import.meta.dir, dest, override);
+  await prepareLauncher(material, dest, override);
   expect(await readFile(join(dest, 'zz-managed.conf'), 'utf8')).toBe(config.replace('/old/releases/abc/daemon.js', dest + '/launcher.js'));
   expect(await readFile(override, 'utf8')).toBe(config);
-  await expect(prepareLauncher(import.meta.dir, dest, override)).rejects.toThrow();
+  await expect(prepareLauncher(material, dest, override)).rejects.toThrow();
 });
 
 test('[REMOTE-023] real launcher switches, registers and reopens admission through Remote settings', async () => {
   await using f = await fixture();
-  await copyFile(join(import.meta.dir, 'launcher.js'), join(f.root, 'launcher.js'));
+  await copyFile(join(material, 'launcher.js'), join(f.root, 'launcher.js'));
   const other = Buffer.concat([f.candidate, Buffer.from('\n')]);
   const old = checksum(other);
   stage(f.root, target, f.candidate); stage(f.root, old, other);
@@ -187,7 +188,7 @@ test('[REMOTE-023] real launcher switches, registers and reopens admission throu
 
 test('[REMOTE-023] built launcher recovers an interrupted trial and a candidate that exits before approval', async () => {
   await using f = await fixture();
-  await copyFile(join(import.meta.dir, 'launcher.js'), join(f.root, 'launcher.js'));
+  await copyFile(join(material, 'launcher.js'), join(f.root, 'launcher.js'));
   const original = Buffer.from(`console.log('original'); process.exit(1)`);
   const old = checksum(original);
   stage(f.root, old, original);

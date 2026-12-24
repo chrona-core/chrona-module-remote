@@ -1,11 +1,12 @@
-{
+export const moduleConfig = {
   "manifestVersion": 1,
   "version": "0.1.0",
   "provides": {
     "provider": "1.0.0"
   },
   "requires": {
-    "kernel.agent": "^1.1.0"
+    "kernel.agent": "^1.2.0",
+    "kernel.lifecycle": "^1.1.0"
   },
   "name": "remote",
   "description": "Remote Pi and Codex providers for Chrona Chat",
@@ -1498,7 +1499,7 @@
     }
   ],
   "keepAlive": true,
-  "activated": true,
+  "register": true,
   "content": false,
   "uses": [
     "agent.register",
@@ -1521,6 +1522,16 @@
     "schema": 1
   },
   "tests": [
-    "test-entry.ts"
-  ]
-}
+    "material-test.ts"
+  ],
+  "metadata": {
+    "schema": 1,
+    "title": "Remote",
+    "titleZh": "远程执行",
+    "description": "通过远程 Chrona Provider daemon 使用 Pi 或 Codex。",
+    "descriptionEn": "Use Pi or Codex through a remote Chrona provider daemon.",
+    "category": "Providers",
+    "categoryZh": "执行提供方",
+    "icon": "server"
+  }
+};

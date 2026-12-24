@@ -626,11 +626,16 @@ test("[CHAT-080] Remote advertises commands for capable Pi and reads only its di
   await using fixture = await createFixture(async (request, url) => {
     if (url.pathname === "/v1/health") {
       expect(request.headers.get("Chrona-Run-Commands")).toBe("1");
-      return Response.json({ ...daemonHealth, commandsVersion: 1, drivers: ["pi", "codex"].map(driver => ({
+      expect(request.headers.get('Chrona-Session')).toBe('1');
+      return Response.json({ ...daemonHealth, commandsVersion: 1, sessionVersion:1, drivers: ["pi", "codex"].map(driver => ({
         driver, label: driver, available: true, capabilities: remoteCapabilities, workspaceRoot: "/remote", directoryPolicy,
       })) });
     }
     if (url.pathname === "/v1/operations/start") { started.resolve(); return Response.json({ operationId }); }
+    if (url.pathname === `${base}/events` && url.searchParams.get('afterSeq') === '0') {
+      const event = {kind:'session', value:{type:'compaction', id:'1', state:'completed', summary:'remote summary'}};
+      return new Response('data: ' + JSON.stringify({seq:1,event}) + '\n\n',{headers:{'content-type':'text/event-stream'}});
+    }
     if (url.pathname === `${base}/commands`) {
       requests.push(request.method);
       return Response.json({ commands: [{ name: "skill:review", source: "skill", description: `Review with ${token}` }] });
@@ -650,6 +655,8 @@ test("[CHAT-080] Remote advertises commands for capable Pi and reads only its di
   expect(await handle("health", { providerId })).toEqual(health);
   const configurationRevision = registrations.get(providerId)!.configuration!.revision;
   const query = { providerId, query: "commands", version: 1, configurationRevision };
+  expect(registrations.get(providerId)!.inspections).toContainEqual({ query:'commands',version:2,scope:'provider' });
+  expect(await handle('inspect',{...query,version:2})).toMatchObject({data:{commands:[{name:'compact',source:'builtin'}]}});
   await expect(handle("inspect", query)).rejects.toMatchObject({ code: "invalid" });
   await expect(handle("inspect", { ...query, operationId })).rejects.toMatchObject({ code: "not_found" });
   const gate = fixture.holdCredentials();
@@ -669,6 +676,8 @@ test("[CHAT-080] Remote advertises commands for capable Pi and reads only its di
   await handle("abort", { operationId });
   await expect(handle("inspect", { ...query, operationId })).rejects.toMatchObject({ code: "conflict" });
   expect(requests).toEqual(["GET"]);
+  for (let i=0; i<100 && !fixture.notifications.length; i++) await Bun.sleep(10);
+  expect(fixture.notifications).toContainEqual(expect.objectContaining({ event: {kind:'session',value:{type:'compaction',id:'1',state:'completed',summary:'remote summary'}} }));
 });
 
 test("[REMOTE-012] application routes inspections, uses public model pages and strips remote credentials", async () => {

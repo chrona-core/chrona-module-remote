@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, realpath, readdir, rename, rm, symlink, write
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { digestOf, eventFrame, type RemoteRun, type ToolResult } from "@chrona-org/provider-kit";
-import { buildDaemon } from "./build";
+import { buildDaemon } from "./release-daemon";
 
 const token = "fake-daemon-validation-token-53cd";
 const fake = `#!${process.execPath}
