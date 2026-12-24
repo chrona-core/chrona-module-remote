@@ -1,75 +1,39 @@
 import { daemon } from "./daemon-release.ts";
 
+const bunStep = { type: "bun", target: "linux-x64", toolchain: "1.4.5" };
+const dependencies = ["bun.lock", "package.json", "patches/provider-kit-0.3.1.patch"];
+const providerInputs = [
+  ...dependencies, "application.ts", "daemon-release.ts", "hosts-config.ts", "maintenance.ts", "schema.ts", "updates.ts",
+];
+
 export const buildConfig = {
-  "steps": [
+  steps: [
     {
-      "type": "bun",
-      "target": "linux-x64",
-      "toolchain": "1.4.5",
-      "entry": "runtime.ts",
-      "inputs": [
-        "application.ts",
-        "bun.lock",
-        "daemon-release.ts",
-        "hosts-config.ts",
-        "maintenance.ts",
-        "package.json",
-        "patches/provider-kit-0.3.1.patch",
-        "runtime.ts",
-        "schema.ts",
-        "updates.ts"
-      ],
-      "outputs": ["index.ts"]
+      ...bunStep,
+      entry: "runtime.ts",
+      inputs: [...providerInputs, "runtime.ts"],
+      outputs: ["index.ts"],
     },
     {
-      "type": "bun",
-      "target": "linux-x64",
-      "toolchain": "1.4.5",
-      "entry": "material-test.ts",
-      "inputs": [
-        "application.ts",
-        "bun.lock",
-        "daemon-release.ts",
-        "hosts-config.ts",
-        "maintenance.ts",
-        "material-test.ts",
-        "package.json",
-        "patches/provider-kit-0.3.1.patch",
-        "schema.ts",
-        "updates.ts"
-      ],
-      "outputs": ["material-test.ts"]
+      ...bunStep,
+      entry: "material-test.ts",
+      inputs: [...providerInputs, "material-test.ts"],
+      outputs: ["material-test.ts"],
     },
     {
-      "type": "bun",
-      "target": "linux-x64",
-      "toolchain": "1.4.5",
-      "entry": "launcher-cli.ts",
-      "inputs": [
-        "bun.lock",
-        "launcher-cli.ts",
-        "launcher.ts",
-        "maintenance.ts",
-        "package.json",
-        "patches/provider-kit-0.3.1.patch"
-      ],
-      "outputs": ["launcher.js"]
+      ...bunStep,
+      entry: "launcher-cli.ts",
+      inputs: [...dependencies, "launcher-cli.ts", "launcher.ts", "maintenance.ts"],
+      outputs: ["launcher.js"],
     },
     {
-      "type": "bun",
-      "target": "linux-x64",
-      "toolchain": "1.4.5",
-      "entry": "prepare-launcher.ts",
-      "inputs": [
-        "bun.lock",
-        "package.json",
-        "patches/provider-kit-0.3.1.patch",
-        "prepare-launcher.ts"
-      ],
-      "outputs": ["prepare-launcher.ts"]
-    }
+      ...bunStep,
+      entry: "prepare-launcher.ts",
+      inputs: [...dependencies, "prepare-launcher.ts"],
+      outputs: ["prepare-launcher.ts"],
+    },
   ],
-  "assets": [
+  assets: [
     daemon,
     {
       "path": "LICENSE",

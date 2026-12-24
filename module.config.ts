@@ -1,3 +1,322 @@
+const operationParameters = {
+  "type": "object",
+  "properties": {
+    "operationId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "operationId"
+  ]
+};
+
+const subagent = {
+  "type": "object",
+  "required": [
+    "version"
+  ],
+  "properties": {
+    "version": {
+      "type": "number",
+      "const": 1
+    }
+  },
+  "additionalProperties": true
+};
+
+const transcriptItems = {
+  "type": "array",
+  "items": {
+    "anyOf": [
+      {
+        "type": "object",
+        "required": [
+          "at",
+          "kind",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "messageId": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "const": "text"
+          },
+          "text": {
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean",
+            "const": true
+          },
+          "partial": {
+            "type": "boolean",
+            "const": true
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "required": [
+          "at",
+          "kind",
+          "inputDigest"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "const": "user"
+          },
+          "inputDigest": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "required": [
+          "at",
+          "kind",
+          "tool",
+          "args"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "messageId": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "const": "tool"
+          },
+          "callId": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "args": {
+            "type": "string"
+          },
+          "partial": {
+            "type": "boolean",
+            "const": true
+          },
+          "argumentChars": {
+            "type": "integer"
+          },
+          "toolPhase": {
+            "type": "string",
+            "enum": [
+              "generating",
+              "ready",
+              "executing",
+              "interrupted"
+            ]
+          },
+          "output": {
+            "type": "string"
+          },
+          "subagent": subagent
+        },
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "required": [
+          "at",
+          "kind",
+          "tool",
+          "text",
+          "error"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "const": "result"
+          },
+          "callId": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "error": {
+            "type": "boolean"
+          },
+          "batchDetails": {
+            "type": "object",
+            "required": [
+              "items",
+              "total",
+              "succeeded",
+              "failed"
+            ],
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "index",
+                    "toolName",
+                    "isError",
+                    "resultText",
+                    "truncated"
+                  ],
+                  "properties": {
+                    "index": {
+                      "type": "integer"
+                    },
+                    "toolName": {
+                      "type": "string",
+                      "enum": [
+                        "read",
+                        "grep",
+                        "find",
+                        "ls",
+                        "bash"
+                      ]
+                    },
+                    "isError": {
+                      "type": "boolean"
+                    },
+                    "resultText": {
+                      "type": "string"
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "total": {
+                "type": "integer"
+              },
+              "succeeded": {
+                "type": "integer"
+              },
+              "failed": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
+          },
+          "subagent": subagent
+        },
+        "additionalProperties": false
+      }
+    ]
+  }
+};
+
+const healthOutput = {
+  "type": "object",
+  "required": [
+    "name",
+    "supportsRunModel",
+    "complete",
+    "available",
+    "sandboxed",
+    "error"
+  ],
+  "properties": {
+    "name": {
+      "type": "string"
+    },
+    "supportsRunModel": {
+      "type": "boolean"
+    },
+    "complete": {
+      "type": "boolean"
+    },
+    "available": {
+      "type": "boolean"
+    },
+    "sandboxed": {
+      "type": "boolean"
+    },
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false
+};
+
+const hostOutput = {
+  "type": "object",
+  "required": [
+    "slug",
+    "name",
+    "endpoint",
+    "enabled",
+    "tokenConfigured"
+  ],
+  "properties": {
+    "slug": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "endpoint": {
+      "type": "string"
+    },
+    "enabled": {
+      "type": "boolean"
+    },
+    "tokenConfigured": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": false
+};
+
+const hostParameters = {
+  "type": "object",
+  "properties": {
+    "slug": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "slug"
+  ]
+};
+
 export const moduleConfig = {
   "manifestVersion": 1,
   "version": "0.1.0",
@@ -15,41 +334,7 @@ export const moduleConfig = {
     {
       "name": "health",
       "description": "health",
-      "output": {
-        "type": "object",
-        "required": [
-          "name",
-          "supportsRunModel",
-          "complete",
-          "available",
-          "sandboxed",
-          "error"
-        ],
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "supportsRunModel": {
-            "type": "boolean"
-          },
-          "complete": {
-            "type": "boolean"
-          },
-          "available": {
-            "type": "boolean"
-          },
-          "sandboxed": {
-            "type": "boolean"
-          },
-          "error": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "additionalProperties": false
-      },
+      "output": healthOutput,
       "parameters": {
         "type": "object",
         "properties": {
@@ -449,17 +734,7 @@ export const moduleConfig = {
         },
         "additionalProperties": false
       },
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "operationId": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "operationId"
-        ]
-      },
+      "parameters": operationParameters,
       "visibility": [
         "kernel"
       ],
@@ -484,17 +759,7 @@ export const moduleConfig = {
         },
         "additionalProperties": false
       },
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "operationId": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "operationId"
-        ]
-      },
+      "parameters": operationParameters,
       "visibility": [
         "kernel"
       ],
@@ -556,17 +821,7 @@ export const moduleConfig = {
         },
         "additionalProperties": false
       },
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "operationId": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "operationId"
-        ]
-      },
+      "parameters": operationParameters,
       "visibility": [
         "kernel"
       ],
@@ -579,245 +834,7 @@ export const moduleConfig = {
       "description": "transcript",
       "output": {
         "anyOf": [
-          {
-            "type": "array",
-            "items": {
-              "anyOf": [
-                {
-                  "type": "object",
-                  "required": [
-                    "at",
-                    "kind",
-                    "text"
-                  ],
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "messageId": {
-                      "type": "string"
-                    },
-                    "at": {
-                      "type": "string"
-                    },
-                    "kind": {
-                      "type": "string",
-                      "const": "text"
-                    },
-                    "text": {
-                      "type": "string"
-                    },
-                    "thinking": {
-                      "type": "boolean",
-                      "const": true
-                    },
-                    "partial": {
-                      "type": "boolean",
-                      "const": true
-                    }
-                  },
-                  "additionalProperties": false
-                },
-                {
-                  "type": "object",
-                  "required": [
-                    "at",
-                    "kind",
-                    "inputDigest"
-                  ],
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "at": {
-                      "type": "string"
-                    },
-                    "kind": {
-                      "type": "string",
-                      "const": "user"
-                    },
-                    "inputDigest": {
-                      "type": "string"
-                    }
-                  },
-                  "additionalProperties": false
-                },
-                {
-                  "type": "object",
-                  "required": [
-                    "at",
-                    "kind",
-                    "tool",
-                    "args"
-                  ],
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "messageId": {
-                      "type": "string"
-                    },
-                    "at": {
-                      "type": "string"
-                    },
-                    "kind": {
-                      "type": "string",
-                      "const": "tool"
-                    },
-                    "callId": {
-                      "type": "string"
-                    },
-                    "tool": {
-                      "type": "string"
-                    },
-                    "args": {
-                      "type": "string"
-                    },
-                    "partial": {
-                      "type": "boolean",
-                      "const": true
-                    },
-                    "argumentChars": {
-                      "type": "integer"
-                    },
-                    "toolPhase": {
-                      "type": "string",
-                      "enum": [
-                        "generating",
-                        "ready",
-                        "executing",
-                        "interrupted"
-                      ]
-                    },
-                    "output": {
-                      "type": "string"
-                    },
-                    "subagent": {
-                      "type": "object",
-                      "required": [
-                        "version"
-                      ],
-                      "properties": {
-                        "version": {
-                          "type": "number",
-                          "const": 1
-                        }
-                      },
-                      "additionalProperties": true
-                    }
-                  },
-                  "additionalProperties": false
-                },
-                {
-                  "type": "object",
-                  "required": [
-                    "at",
-                    "kind",
-                    "tool",
-                    "text",
-                    "error"
-                  ],
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "at": {
-                      "type": "string"
-                    },
-                    "kind": {
-                      "type": "string",
-                      "const": "result"
-                    },
-                    "callId": {
-                      "type": "string"
-                    },
-                    "tool": {
-                      "type": "string"
-                    },
-                    "text": {
-                      "type": "string"
-                    },
-                    "error": {
-                      "type": "boolean"
-                    },
-                    "batchDetails": {
-                      "type": "object",
-                      "required": [
-                        "items",
-                        "total",
-                        "succeeded",
-                        "failed"
-                      ],
-                      "properties": {
-                        "items": {
-                          "type": "array",
-                          "items": {
-                            "type": "object",
-                            "required": [
-                              "index",
-                              "toolName",
-                              "isError",
-                              "resultText",
-                              "truncated"
-                            ],
-                            "properties": {
-                              "index": {
-                                "type": "integer"
-                              },
-                              "toolName": {
-                                "type": "string",
-                                "enum": [
-                                  "read",
-                                  "grep",
-                                  "find",
-                                  "ls",
-                                  "bash"
-                                ]
-                              },
-                              "isError": {
-                                "type": "boolean"
-                              },
-                              "resultText": {
-                                "type": "string"
-                              },
-                              "truncated": {
-                                "type": "boolean"
-                              }
-                            },
-                            "additionalProperties": false
-                          }
-                        },
-                        "total": {
-                          "type": "integer"
-                        },
-                        "succeeded": {
-                          "type": "integer"
-                        },
-                        "failed": {
-                          "type": "integer"
-                        }
-                      },
-                      "additionalProperties": false
-                    },
-                    "subagent": {
-                      "type": "object",
-                      "required": [
-                        "version"
-                      ],
-                      "properties": {
-                        "version": {
-                          "type": "number",
-                          "const": 1
-                        }
-                      },
-                      "additionalProperties": true
-                    }
-                  },
-                  "additionalProperties": false
-                }
-              ]
-            }
-          },
+          transcriptItems,
           {
             "type": "object",
             "required": [
@@ -826,245 +843,7 @@ export const moduleConfig = {
               "gaps"
             ],
             "properties": {
-              "items": {
-                "type": "array",
-                "items": {
-                  "anyOf": [
-                    {
-                      "type": "object",
-                      "required": [
-                        "at",
-                        "kind",
-                        "text"
-                      ],
-                      "properties": {
-                        "id": {
-                          "type": "string"
-                        },
-                        "messageId": {
-                          "type": "string"
-                        },
-                        "at": {
-                          "type": "string"
-                        },
-                        "kind": {
-                          "type": "string",
-                          "const": "text"
-                        },
-                        "text": {
-                          "type": "string"
-                        },
-                        "thinking": {
-                          "type": "boolean",
-                          "const": true
-                        },
-                        "partial": {
-                          "type": "boolean",
-                          "const": true
-                        }
-                      },
-                      "additionalProperties": false
-                    },
-                    {
-                      "type": "object",
-                      "required": [
-                        "at",
-                        "kind",
-                        "inputDigest"
-                      ],
-                      "properties": {
-                        "id": {
-                          "type": "string"
-                        },
-                        "at": {
-                          "type": "string"
-                        },
-                        "kind": {
-                          "type": "string",
-                          "const": "user"
-                        },
-                        "inputDigest": {
-                          "type": "string"
-                        }
-                      },
-                      "additionalProperties": false
-                    },
-                    {
-                      "type": "object",
-                      "required": [
-                        "at",
-                        "kind",
-                        "tool",
-                        "args"
-                      ],
-                      "properties": {
-                        "id": {
-                          "type": "string"
-                        },
-                        "messageId": {
-                          "type": "string"
-                        },
-                        "at": {
-                          "type": "string"
-                        },
-                        "kind": {
-                          "type": "string",
-                          "const": "tool"
-                        },
-                        "callId": {
-                          "type": "string"
-                        },
-                        "tool": {
-                          "type": "string"
-                        },
-                        "args": {
-                          "type": "string"
-                        },
-                        "partial": {
-                          "type": "boolean",
-                          "const": true
-                        },
-                        "argumentChars": {
-                          "type": "integer"
-                        },
-                        "toolPhase": {
-                          "type": "string",
-                          "enum": [
-                            "generating",
-                            "ready",
-                            "executing",
-                            "interrupted"
-                          ]
-                        },
-                        "output": {
-                          "type": "string"
-                        },
-                        "subagent": {
-                          "type": "object",
-                          "required": [
-                            "version"
-                          ],
-                          "properties": {
-                            "version": {
-                              "type": "number",
-                              "const": 1
-                            }
-                          },
-                          "additionalProperties": true
-                        }
-                      },
-                      "additionalProperties": false
-                    },
-                    {
-                      "type": "object",
-                      "required": [
-                        "at",
-                        "kind",
-                        "tool",
-                        "text",
-                        "error"
-                      ],
-                      "properties": {
-                        "id": {
-                          "type": "string"
-                        },
-                        "at": {
-                          "type": "string"
-                        },
-                        "kind": {
-                          "type": "string",
-                          "const": "result"
-                        },
-                        "callId": {
-                          "type": "string"
-                        },
-                        "tool": {
-                          "type": "string"
-                        },
-                        "text": {
-                          "type": "string"
-                        },
-                        "error": {
-                          "type": "boolean"
-                        },
-                        "batchDetails": {
-                          "type": "object",
-                          "required": [
-                            "items",
-                            "total",
-                            "succeeded",
-                            "failed"
-                          ],
-                          "properties": {
-                            "items": {
-                              "type": "array",
-                              "items": {
-                                "type": "object",
-                                "required": [
-                                  "index",
-                                  "toolName",
-                                  "isError",
-                                  "resultText",
-                                  "truncated"
-                                ],
-                                "properties": {
-                                  "index": {
-                                    "type": "integer"
-                                  },
-                                  "toolName": {
-                                    "type": "string",
-                                    "enum": [
-                                      "read",
-                                      "grep",
-                                      "find",
-                                      "ls",
-                                      "bash"
-                                    ]
-                                  },
-                                  "isError": {
-                                    "type": "boolean"
-                                  },
-                                  "resultText": {
-                                    "type": "string"
-                                  },
-                                  "truncated": {
-                                    "type": "boolean"
-                                  }
-                                },
-                                "additionalProperties": false
-                              }
-                            },
-                            "total": {
-                              "type": "integer"
-                            },
-                            "succeeded": {
-                              "type": "integer"
-                            },
-                            "failed": {
-                              "type": "integer"
-                            }
-                          },
-                          "additionalProperties": false
-                        },
-                        "subagent": {
-                          "type": "object",
-                          "required": [
-                            "version"
-                          ],
-                          "properties": {
-                            "version": {
-                              "type": "number",
-                              "const": 1
-                            }
-                          },
-                          "additionalProperties": true
-                        }
-                      },
-                      "additionalProperties": false
-                    }
-                  ]
-                }
-              },
+              "items": transcriptItems,
               "nextCursor": {
                 "type": [
                   "string",
@@ -1288,34 +1067,7 @@ export const moduleConfig = {
       "description": "List configured remote Pi hosts and their credential status.",
       "output": {
         "type": "array",
-        "items": {
-          "type": "object",
-          "required": [
-            "slug",
-            "name",
-            "endpoint",
-            "enabled",
-            "tokenConfigured"
-          ],
-          "properties": {
-            "slug": {
-              "type": "string"
-            },
-            "name": {
-              "type": "string"
-            },
-            "endpoint": {
-              "type": "string"
-            },
-            "enabled": {
-              "type": "boolean"
-            },
-            "tokenConfigured": {
-              "type": "boolean"
-            }
-          },
-          "additionalProperties": false
-        }
+        "items": hostOutput
       },
       "parameters": {
         "type": "object",
@@ -1333,34 +1085,7 @@ export const moduleConfig = {
     {
       "name": "save-host",
       "description": "Create or update a remote Pi host configuration.",
-      "output": {
-        "type": "object",
-        "required": [
-          "slug",
-          "name",
-          "endpoint",
-          "enabled",
-          "tokenConfigured"
-        ],
-        "properties": {
-          "slug": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "endpoint": {
-            "type": "string"
-          },
-          "enabled": {
-            "type": "boolean"
-          },
-          "tokenConfigured": {
-            "type": "boolean"
-          }
-        },
-        "additionalProperties": false
-      },
+      "output": hostOutput,
       "parameters": {
         "type": "object",
         "properties": {
@@ -1394,45 +1119,8 @@ export const moduleConfig = {
     {
       "name": "remove-host",
       "description": "Remove a configured remote Pi host by slug.",
-      "output": {
-        "type": "object",
-        "required": [
-          "slug",
-          "name",
-          "endpoint",
-          "enabled",
-          "tokenConfigured"
-        ],
-        "properties": {
-          "slug": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "endpoint": {
-            "type": "string"
-          },
-          "enabled": {
-            "type": "boolean"
-          },
-          "tokenConfigured": {
-            "type": "boolean"
-          }
-        },
-        "additionalProperties": false
-      },
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "slug": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "slug"
-        ]
-      },
+      "output": hostOutput,
+      "parameters": hostParameters,
       "agentTool": false,
       "visibility": [
         "owner"
@@ -1443,52 +1131,8 @@ export const moduleConfig = {
     {
       "name": "test-host",
       "description": "Check connectivity and Pi runtime health for a remote host.",
-      "output": {
-        "type": "object",
-        "required": [
-          "name",
-          "supportsRunModel",
-          "complete",
-          "available",
-          "sandboxed",
-          "error"
-        ],
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "supportsRunModel": {
-            "type": "boolean"
-          },
-          "complete": {
-            "type": "boolean"
-          },
-          "available": {
-            "type": "boolean"
-          },
-          "sandboxed": {
-            "type": "boolean"
-          },
-          "error": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "additionalProperties": false
-      },
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "slug": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "slug"
-        ]
-      },
+      "output": healthOutput,
+      "parameters": hostParameters,
       "agentTool": false,
       "visibility": [
         "owner"

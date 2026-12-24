@@ -16,7 +16,7 @@ import { createPreviewBridge } from "@chrona-org/provider-kit/transport/preview-
 import { requireChatWorktreeCaller, workspaceArgs, type WorktreeArgs } from "@chrona-org/provider-kit/transport/workspace";
 import { createUpdates } from './updates';
 import { openHosts, providerId, revision, secretName, type Host } from "./hosts-config";
-import { endpoints, inject, inspectInput, settingsInput, startInput, transcriptInput } from "./schema";
+import { endpoints, inspectInput, settingsInput, startInput, transcriptInput } from "./schema";
 
 type Start = z.infer<typeof startInput>;
 type Operation = { operationId: string; slug: string; endpoint: string; driver: RemoteDriver; directory: string; digest: string; seq: number; dispatched: number; restricted: number; stopping: number; outcome: string | null };
@@ -154,9 +154,8 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       return redactTranscript(result, [token]);
     } catch (error) { return unavailable(explain(error), driver); }
   }
-  async function view(host: Host, values?: Record<string, string>) {
+  function view(host: Host, saved: Record<string, string>) {
     const { removed: _removed, ...fields } = host;
-    const saved = values ?? await credentials();
     return { ...fields, tokenConfigured: Object.hasOwn(saved, host.slug) && Boolean(saved[host.slug]) };
   }
   function operation(id: string) {
@@ -334,19 +333,16 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
             if (stopping.signal.aborted) return;
             if (event.kind === 'session') {
               if (binding) await bridge.event(binding.callbacks, { kind: 'session', value: redactTranscript(event.value, [token]) });
-              checkpoint.run(seq, null, null, id);
             } else if (event.kind === "transcript_item") {
               const store = openTranscriptStore(row.directory, [token]);
               try { store.append(id, seq, event.item); }
               finally { store.close(); }
-              checkpoint.run(seq, null, null, id);
             } else if (event.kind === "live_partial") {
               if (binding) {
                 binding.partial = redact(event.text, [token], 24_000);
                 binding.thinking = event.thinking;
                 if (!event.thinking) output?.snapshot(event.text);
               }
-              checkpoint.run(seq, null, null, id);
             } else if (event.kind === "live_tool") {
               if (binding) {
                 const progress = binding.progress ??= new Map();
@@ -358,13 +354,11 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
                   await bridge.event(binding.callbacks, { kind: 'progress', value: { phase: 'thinking', tool: event.draft.tool } });
                 }
               }
-              checkpoint.run(seq, null, null, id);
             } else if (event.kind === "tool_call") {
               if (!observed.outcome && !operation(id).stopping) {
                 recordToolCall.immediate(id, seq, event);
                 scheduleToolExecution(id, event, token, binding);
-              } else {
-                checkpoint.run(seq, null, null, id);
+                continue;
               }
             } else if (event.kind === "before_agent_start") {
               if (binding && !observed.outcome && !operation(id).stopping) {
@@ -374,12 +368,12 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
                   if (!operation(id).stopping && live.get(id) === binding) await remote.toolResult(id, { callId: event.callId, result: { output } });
                 } catch (error) { log("hook_delivery_unavailable", error, "Local Chrona could not relay the startup hook"); }
               }
-              checkpoint.run(seq, null, null, id);
             } else if (event.kind === "settled") {
               await output?.close();
               await settleLocally({ ...operation(id), seq }, redactTranscript(event.outcome, [token]), binding);
               return;
             }
+            checkpoint.run(seq, null, null, id);
           }
           if (!observed.outcome && !operation(id).stopping) {
             await flushToolResults(id, remote, token, binding);
@@ -398,12 +392,6 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   async function start(input: Start) {
     const { operationId, callbacks, sessionDir, prompt, systemPrompt, sessionId, deadline, model, providerOptions, tools = [] } = input;
     const digest = digestOf(input);
-    const existing = find.get(operationId);
-    if (existing) {
-      if (existing.digest !== digest) throw new ProviderError("conflict", "Remote operation input changed");
-      follow(operationId);
-      return { operationId };
-    }
     const { model: modelOverride, remoteCwd, chronaRestrictedDelegation, chronaRestrictedParentRunId, chronaRestrictedRoot, ...options } = providerOptions ?? {};
     const restricted = Object.hasOwn(providerOptions ?? {}, "chronaRestrictedDelegation") ||
       Object.hasOwn(providerOptions ?? {}, "chronaRestrictedParentRunId") || Object.hasOwn(providerOptions ?? {}, "chronaRestrictedRoot");
@@ -415,10 +403,10 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       systemPrompt: [systemPrompt, boundary].filter(Boolean).join("\n\n"), model: model ?? modelOverride, providerOptions: providerOptions ? options : undefined,
       ...(input.images?.length ? { images: input.images } : {}), tools: tools.map(({ reference: _reference, ...tool }) => tool) };
     return change(async () => {
-      const host = findHost(input.providerId);
       const prior = find.get(operationId);
       if (prior && prior.digest !== digest) throw new ProviderError("conflict", "Remote operation input changed");
       if (!prior) {
+        const host = findHost(input.providerId);
         if (host && updates.pending(host)) throw new ProviderError('conflict', '节点更新中，暂不接受新任务');
         insert.run(operationId, host?.slug ?? "", host?.endpoint ?? "", sessionDir, digest, Number(restricted), driver);
         let error: string | undefined;
@@ -590,8 +578,9 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   }
   async function settingsView() {
     const tokens = await credentials();
-    const items = await Promise.all(hosts.list().filter(host => !host.removed).map(host => view(host, tokens)));
-    const nodes = items.map(item => updates.describe(hosts.get(item.slug)!));
+    const configured = hosts.list().filter(host => !host.removed);
+    const items = configured.map(host => view(host, tokens));
+    const nodes = configured.map(updates.describe);
     const banners = nodes.flatMap((node, i) => !items[i].enabled ? [] : [
       { tone: node.mode === 'notify' && node.actions.some(action => action.id.startsWith('update-')) ? 'warning' : 'info', text: node.detail },
       ...node.history.map(text => ({ tone: 'info', text })),
@@ -610,23 +599,24 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       secretBinding: { secretName, fieldFromItemKey: true, inputLabel: "Bearer Token", requiredOnCreate: true },
       rowAction: { id: "test", label: "测试连接" }, rowActions: nodes.flatMap(node => node.actions),
     }] }], values: { hosts: items.map((host, index) => {
-      const probe = hostProbes.get(host.slug), current = hosts.get(host.slug);
-      const available = current && probe?.revision === revision(current) ? probe.available : undefined;
+      const probe = hostProbes.get(host.slug);
+      const available = probe?.revision === revision(configured[index]) ? probe.available : undefined;
       const label = !host.enabled ? "已停用" : !host.tokenConfigured ? "缺少凭据" : available === undefined ? "待测试" : available ? "在线" : "离线";
       return { ...host, updatePolicy: nodes[index].mode, _actions: nodes[index].actions.map(item => item.id), _status: { tone: available === true ? "success" : available === false || !host.tokenConfigured ? "warning" : "info", label, detail: providerId(host) } };
     }) } };
   }
-  async function saveHost(raw: unknown, remove = false, mode?: string) {
+  function saveHost(input: Omit<Host, "removed"> | { slug: string }, mode?: string) {
     return change(async () => {
-      const previous = hosts.get((raw as Host).slug);
-      if (previous && updates.changing(previous) && (remove || !(raw as Host).enabled || (raw as Host).endpoint !== previous.endpoint))
+      const previous = hosts.get(input.slug);
+      const remove = !("endpoint" in input);
+      if (previous && updates.changing(previous) && (remove || !input.enabled || input.endpoint !== previous.endpoint))
         throw new ProviderError('conflict', '请先取消或完成节点更新');
-      const host = remove ? hosts.remove(endpoints["remove-host"].input.parse(raw).slug) : hosts.put(endpoints["save-host"].input.parse(raw));
+      const host = remove ? hosts.remove(input.slug) : hosts.put(input);
       if (previous && (remove || previous.endpoint !== host.endpoint)) updates.forget(previous);
       if (!remove && mode !== undefined) updates.setPolicy(host, mode || 'manual');
       registrationDirty = true;
       await sync(remove ? undefined : host);
-      return view(host);
+      return view(host, await credentials());
     });
   }
   return {
@@ -636,18 +626,23 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       if (registrationDirty) await change(() => sync());
       await Promise.all(hosts.list().map(host => updates.refresh(host)));
     },
-    async stop() { previews.stop(); stopping.abort(); await Promise.all([updates.close(), ...following.values(), ...executingTools.values()]); db.close(); },
+    async stop() {
+      previews.stop();
+      stopping.abort();
+      await Promise.all([mutations, updates.close(), ...following.values(), ...executingTools.values()]);
+      hosts.close();
+      db.close();
+    },
     async handle(name: keyof typeof endpoints, raw: unknown, caller?: { kind?: string; module?: string }) {
       if (name === "worktree") {
         requireChatWorktreeCaller(caller);
         return worktree(endpoints.worktree.input.parse(raw));
       }
-      const schema = endpoints[name];
-      if (!schema) throw new ProviderError("not_found", "Remote provider tool not found");
-      const input = schema.input.parse(raw);
+      if (!Object.hasOwn(endpoints, name)) throw new ProviderError("not_found", "Remote provider tool not found");
       if (name === "hosts") {
+        endpoints.hosts.input.parse(raw);
         const values = await credentials();
-        return Promise.all(hosts.list().filter(host => !host.removed).map(host => view(host, values)));
+        return hosts.list().filter(host => !host.removed).map(host => view(host, values));
       }
       if (name === "settings") {
         const settings = settingsInput.parse(raw);
@@ -680,12 +675,12 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
         if (settings.action === 'upsert-item') {
           const { updatePolicy, ...host } = settings.item!;
           if (updatePolicy !== undefined && !manager) throw new ProviderError('forbidden', '需要用户操作');
-          await saveHost(host, false, updatePolicy);
+          await saveHost(host, updatePolicy);
         }
-        if (settings.action === "delete-item") await saveHost({ slug: settings.itemKey }, true);
+        if (settings.action === "delete-item") await saveHost({ slug: settings.itemKey! });
         return settingsView();
       }
-      if (name === "save-host" || name === "remove-host") return saveHost(raw, name === "remove-host");
+      if (name === "save-host" || name === "remove-host") return saveHost(endpoints[name].input.parse(raw));
       if (name === "test-host") return health(hosts.get(endpoints["test-host"].input.parse(raw).slug), true);
       if (name === "health") {
         const { providerId } = endpoints.health.input.parse(raw);
@@ -694,7 +689,8 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       if (name === "inspect") return inspect(inspectInput.parse(raw));
       if (name === "start") return start(startInput.parse(raw));
       if (name === "transcript") return transcript(transcriptInput.parse(raw));
-      const row = operation((input as { operationId: string }).operationId);
+      const injection = name === "inject" ? endpoints.inject.input.parse(raw) : undefined;
+      const row = operation(injection?.operationId ?? endpoints.status.input.parse(raw).operationId);
       if (name === "status") { follow(row.operationId); return { operationId: row.operationId, outcome: row.outcome ? remoteOutcome.parse(JSON.parse(row.outcome)) : null, failure: false }; }
       if (name === "release") {
         if (row.outcome) clearToolCalls.run(row.operationId);
@@ -725,7 +721,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       }
       try {
         const { remote } = await client(row);
-        const reply = name === "inject" ? await remote.inject(row.operationId, inject.parse(raw).message)
+        const reply = injection ? await remote.inject(row.operationId, injection.message)
           : await remote.abort(row.operationId, Boolean(row.restricted));
         wakeFollow(row.operationId);
         return reply;

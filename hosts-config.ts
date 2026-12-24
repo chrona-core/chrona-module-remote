@@ -29,7 +29,7 @@ export function openHosts(path: string, active: (slug: string) => boolean) {
   const list = () => all.all().map(decode);
   const get = (key: string) => { const row = bySlug.get(key); return row ? decode(row) : undefined; };
   return {
-    list, get,
+    list, get, close: () => db.close(),
     hasCodex: (slug: string) => knownCodex.get(slug) !== null,
     rememberCodex: (slug: string) => rememberCodex.run(slug),
     put(raw: z.input<typeof hostInput>) {
