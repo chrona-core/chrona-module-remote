@@ -107,7 +107,8 @@ test.skipIf(process.platform === "win32")("[REMOTE-016] registers both drivers a
   });
   let app = createApp();
   cleanup.defer(() => app.stop());
-  await app.handle("save-host", { slug: "fixture", name: "Fixture", endpoint: server.url.origin, enabled: true });
+  app.configure([{ slug: "fixture", name: "Fixture", endpoint: server.url.origin, enabled: true }]);
+  await app.activate();
   const providerId = "remote-fixture-codex", piId = "remote-fixture-pi";
   expect(registrations.get(piId)?.capabilities).toMatchObject({ images: true, restrictedDelegation: true });
   const registration = registrations.get(providerId)!;

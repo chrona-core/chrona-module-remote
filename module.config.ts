@@ -908,7 +908,7 @@ export const moduleConfig = {
     },
     {
       "name": "settings",
-      "description": "Read or update remote Pi host configurations and test host connectivity.",
+      "description": "Read or validate Remote host configuration and test connectivity.",
       "output": {
         "anyOf": [
           {
@@ -985,7 +985,8 @@ export const moduleConfig = {
               },
               "message": {
                 "type": "string"
-              }
+              },
+              "settings": { "type": "object", "properties": {}, "additionalProperties": true }
             },
             "additionalProperties": false
           }
@@ -998,53 +999,14 @@ export const moduleConfig = {
             "type": "string",
             "enum": [
               "read",
-              "upsert-item",
-              "delete-item",
+              "validate",
               "item-action"
             ]
           },
           "collection": {
             "type": "string"
           },
-          "item": {
-            "type": "object",
-            "properties": {
-              "slug": {
-                "type": "string"
-              },
-              "name": {
-                "type": "string"
-              },
-              "endpoint": {
-                "type": "string"
-              },
-              "enabled": {
-                "type": "boolean"
-              },
-              "updatePolicy": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "enum": [
-                      "manual",
-                      "idle",
-                      "notify"
-                    ]
-                  },
-                  {
-                    "type": "string"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "slug",
-              "name",
-              "endpoint",
-              "enabled"
-            ],
-            "additionalProperties": false
-          },
+          "input": { "type": "object", "properties": {}, "additionalProperties": true },
           "itemKey": {
             "type": "string"
           },
@@ -1083,52 +1045,6 @@ export const moduleConfig = {
       "policy": "allow"
     },
     {
-      "name": "save-host",
-      "description": "Create or update a remote Pi host configuration.",
-      "output": hostOutput,
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "slug": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "endpoint": {
-            "type": "string"
-          },
-          "enabled": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "slug",
-          "name",
-          "endpoint",
-          "enabled"
-        ]
-      },
-      "agentTool": false,
-      "visibility": [
-        "owner"
-      ],
-      "idempotent": false,
-      "policy": "allow"
-    },
-    {
-      "name": "remove-host",
-      "description": "Remove a configured remote Pi host by slug.",
-      "output": hostOutput,
-      "parameters": hostParameters,
-      "agentTool": false,
-      "visibility": [
-        "owner"
-      ],
-      "idempotent": false,
-      "policy": "allow"
-    },
-    {
       "name": "test-host",
       "description": "Check connectivity and Pi runtime health for a remote host.",
       "output": healthOutput,
@@ -1163,7 +1079,7 @@ export const moduleConfig = {
   ],
   "params": {},
   "data": {
-    "schema": 1
+    "schema": 2, "migrate": "migrate.ts"
   },
   "tests": [
     "material-test.ts"

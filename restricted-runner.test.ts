@@ -112,7 +112,8 @@ export default pi => {
   await local.activate();
   const remote = createRemoteApplication(join(root, "remote-data"), call);
   cleanup.defer(() => remote.stop());
-  await remote.handle("save-host", { slug: "fixture", name: "Fixture", endpoint: url, enabled: true });
+  remote.configure([{ slug: "fixture", name: "Fixture", endpoint: url, enabled: true }]);
+  await remote.activate();
   const providerId = "remote-fixture-pi";
   const kernel = { kind: "kernel" };
   const base = { callbacks: crypto.randomUUID(), lane: "background", cwd, sessionId: null, systemPrompt: "Fixture",

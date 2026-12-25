@@ -14,6 +14,7 @@ export const buildConfig = {
       inputs: [...providerInputs, "runtime.ts"],
       outputs: ["index.ts"],
     },
+    { ...bunStep, entry: "migrate.ts", inputs: [...dependencies, "migrate.ts", "export-hosts.ts", "hosts-config.ts", "maintenance.ts"], outputs: ["migrate.ts"] },
     {
       ...bunStep,
       entry: "material-test.ts",

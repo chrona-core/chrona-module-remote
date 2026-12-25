@@ -15,7 +15,8 @@ const app = createRemoteApplication(data, async (target, args) => {
 try {
   await app.activate();
   assert.deepEqual(await app.handle("hosts", {}), []);
-  await app.handle("save-host", { slug: "fixture", name: "Fixture", endpoint: "http://127.0.0.1:1", enabled: true });
+  app.configure([{ slug: "fixture", name: "Fixture", endpoint: "http://127.0.0.1:1", enabled: true }]);
+  await app.activate();
   assert.equal((registrations[0] as { id: string }).id, "remote-fixture-pi");
   assert.equal((await app.handle("health", { providerId: "remote-fixture-pi" }) as { error: string }).error, "Remote credential is missing");
 } finally {

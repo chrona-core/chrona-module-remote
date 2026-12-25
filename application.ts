@@ -1,6 +1,6 @@
 import { createOutput } from "@chrona-org/provider-kit/shell/output";
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { agentHookContribution, type AgentProviderRegistration, type providerModelsV1 } from "@chrona-org/provider-kit/contracts";
@@ -15,7 +15,7 @@ import { piSessionCommands } from '@chrona-org/provider-kit/drivers/pi/adapter/p
 import { createPreviewBridge } from "@chrona-org/provider-kit/transport/preview-bridge";
 import { requireChatWorktreeCaller, workspaceArgs, type WorktreeArgs } from "@chrona-org/provider-kit/transport/workspace";
 import { createUpdates } from './updates';
-import { openHosts, providerId, revision, secretName, type Host } from "./hosts-config";
+import { configurationDigest, configuredHosts, providerId, revision, secretName, type Host } from "./hosts-config";
 import { endpoints, inspectInput, settingsInput, startInput, transcriptInput } from "./schema";
 
 type Start = z.infer<typeof startInput>;
@@ -60,13 +60,13 @@ function declaration(host: Host, driver: RemoteDriver, images: boolean, health?:
 export function createRemoteApplication(data: string, call: RuntimeCall, transport = fetch) {
   const previews = createPreviewBridge();
   mkdirSync(data, { recursive: true, mode: 0o700 });
+  if (existsSync(join(data, "hosts.sqlite"))) throw new Error("Migrate Remote data before starting this version");
   const db = new Database(join(data, "operations.sqlite"), { create: true, strict: true });
   db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 3000;" +
     "CREATE TABLE IF NOT EXISTS runs (operationId TEXT PRIMARY KEY, slug TEXT NOT NULL, endpoint TEXT NOT NULL, directory TEXT NOT NULL, digest TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, dispatched INTEGER NOT NULL DEFAULT 0, restricted INTEGER NOT NULL DEFAULT 0, driver TEXT NOT NULL, stopping INTEGER NOT NULL DEFAULT 0, outcome TEXT);" +
     "CREATE TABLE IF NOT EXISTS worktree_requests (id TEXT PRIMARY KEY, digest TEXT NOT NULL);" +
     "CREATE TABLE IF NOT EXISTS pending_tools (operationId TEXT NOT NULL, callId TEXT NOT NULL, event TEXT NOT NULL, result TEXT, PRIMARY KEY(operationId, callId));");
   const find = db.query<Operation, [string]>("SELECT * FROM runs WHERE operationId = ?");
-  const active = db.query<{ slug: string }, [string]>("SELECT slug FROM runs WHERE slug = ? AND outcome IS NULL LIMIT 1");
   const open = db.query<Operation, []>("SELECT * FROM runs WHERE outcome IS NULL");
   const insert = db.query("INSERT INTO runs (operationId, slug, endpoint, directory, digest, restricted, driver) VALUES (?, ?, ?, ?, ?, ?, ?)");
   const checkpoint = db.query("UPDATE runs SET seq = ?, outcome = ?, dispatched = coalesce(?, dispatched) WHERE operationId = ?");
@@ -81,7 +81,12 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     saveToolCall.run(id, event.callId, JSON.stringify(event));
     checkpoint.run(seq, null, null, id);
   });
-  const hosts = openHosts(join(data, "hosts.sqlite"), slug => active.get(slug) !== null);
+  let hosts = new Map<string, Host>();
+  const list = () => [...hosts.values()].sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
+  db.exec("CREATE TABLE IF NOT EXISTS codex_hosts (slug TEXT PRIMARY KEY)");
+  const knownCodex = db.query("SELECT slug FROM codex_hosts WHERE slug = ?");
+  const hasCodex = (slug: string) => knownCodex.get(slug) !== null;
+  const rememberCodex = db.query("INSERT OR IGNORE INTO codex_hosts (slug) VALUES (?)");
   const bridge = runtimeBridge(call), live = new Map<string, Live>(), following = new Map<string, Promise<void>>();
   const executingTools = new Map<string, Promise<void>>();
   const pollWake = new Map<string, AbortController>();
@@ -90,7 +95,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   const modelCache = createModelCache<ModelsData>(15_000);
   const piPages = createModelCache<ModelsData>(0);
   let mutations: Promise<unknown> = Promise.resolve();
-  let registrationDirty = true;
+  let registrationDirty = false;
   const hostProbes = new Map<string, { revision: string; available: boolean }>();
   const log = (event: string, error: unknown, fallback = "Remote daemon did not respond") =>
     console.error(JSON.stringify({ component: "remote", event, error: error instanceof ProviderError ? error.message : fallback }));
@@ -101,11 +106,11 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     return pending;
   }
   async function sync(changed?: Host, verified?: Awaited<ReturnType<ReturnType<typeof createRemoteClient>['health']>>) {
-    const providers = await Promise.all(hosts.list().filter(host => !host.removed).map(async host => {
+    const providers = await Promise.all(list().map(async host => {
       const health = verified && host.slug === changed?.slug ? verified : host.enabled ? await client(host).then(({ remote }) => remote.health()).catch(() => null) : null;
       const registrations = [declaration(host, "pi", acceptsImages(health, "pi"), health)];
-      if (health?.drivers?.some(driver => driver.driver === "codex")) hosts.rememberCodex(host.slug);
-      if (hosts.hasCodex(host.slug)) registrations.push(declaration(host, "codex", acceptsImages(health, "codex")));
+      if (health?.drivers?.some(driver => driver.driver === "codex")) rememberCodex.run(host.slug);
+      if (hasCodex(host.slug)) registrations.push(declaration(host, "codex", acceptsImages(health, "codex")));
       return registrations;
     }));
     const configured = providers.flat();
@@ -115,7 +120,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     await call("agent.prune", { keep: configured.map(entry => entry.id) });
     registrationDirty = failures.some(({ error }) => !(error && typeof error === "object" && "code" in error && error.code === "conflict"));
     for (const { error } of failures) log("host_registration_failed", error, "Local Chrona could not register the provider");
-    if (changed && failures.some(({ id }) => id === providerId(changed) || id === providerId(changed, "codex"))) throw new ProviderError("conflict", "Host was saved locally but its provider registration failed");
+    if (failures.some(({ id }) => !changed || id === providerId(changed) || id === providerId(changed, "codex"))) throw new ProviderError("conflict", "Remote provider registration failed");
   }
   async function credentials() {
     try { return z.strictObject({ value: z.record(z.string(), z.string()) }).parse(await call("secrets.get", { name: secretName })).value; }
@@ -134,17 +139,17 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     async host => {
       const candidate = await (await client(host)).remote.health();
       if (!candidate.available || candidate.drivers?.some(driver => !driver.available) ||
-          (hosts.hasCodex(host.slug) && !candidate.drivers?.some(driver => driver.driver === 'codex')))
+          (hasCodex(host.slug) && !candidate.drivers?.some(driver => driver.driver === 'codex')))
         throw Error('Candidate health unavailable');
       await change(async () => {
         if (hosts.get(host.slug)?.endpoint !== host.endpoint) throw Error('Host changed');
         await sync(host, candidate);
       });
     }, host => { const now = hosts.get(host.slug); return !!now && revision(now) === revision(host); }, stopping.signal);
-  function findHost(id: string) { return hosts.list().find(host => providerId(host, driverFor(id)) === id); }
+  function findHost(id: string) { return list().find(host => providerId(host, driverFor(id)) === id); }
   async function health(host?: Host, checkDisabled = false, driver: RemoteDriver = "pi") {
     if (host && !checkDisabled && updates.pending(host)) return unavailable('节点维护中', driver);
-    if (!host || host.removed || !host.enabled && !checkDisabled) return unavailable("Remote host is disabled or removed", driver);
+    if (!host || !host.enabled && !checkDisabled) return unavailable("Remote host is disabled or removed", driver);
     try {
       const { remote, token } = await client(host, driver);
       const { hostname: _host, platform: _os, workspaceRoot: _root, drivers, beforeAgentStart: _hook, templateVersion: _template, commandsVersion: _commands, sessionVersion: _session, workspaceVersion: _workspace, ...result } = await remote.health();
@@ -155,7 +160,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     } catch (error) { return unavailable(explain(error), driver); }
   }
   function view(host: Host, saved: Record<string, string>) {
-    const { removed: _removed, ...fields } = host;
+    const { updatePolicy: _policy, ...fields } = host;
     return { ...fields, tokenConfigured: Object.hasOwn(saved, host.slug) && Boolean(saved[host.slug]) };
   }
   function operation(id: string) {
@@ -410,7 +415,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
         if (host && updates.pending(host)) throw new ProviderError('conflict', '节点更新中，暂不接受新任务');
         insert.run(operationId, host?.slug ?? "", host?.endpoint ?? "", sessionDir, digest, Number(restricted), driver);
         let error: string | undefined;
-        if (!host?.enabled || host.removed || revision(host) !== input.configurationRevision || driver === "codex" && !hosts.hasCodex(host.slug)) {
+        if (!host?.enabled || revision(host) !== input.configurationRevision || driver === "codex" && !hasCodex(host.slug)) {
           error = "Remote host configuration changed or the input is unsupported";
         } else if (modelOverride !== undefined && (typeof modelOverride !== "string" || model && modelOverride !== model)) {
           error = "Remote model conflicts with the admitted model or is invalid";
@@ -456,13 +461,13 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     }
     const driver = driverFor(input.providerId);
     const host = findHost(input.providerId);
-    if (input.query === 'commands' && input.version === 2 && !input.operationId && driver === 'pi' && host?.enabled && !host.removed &&
+    if (input.query === 'commands' && input.version === 2 && !input.operationId && driver === 'pi' && host?.enabled &&
         revision(host) === input.configurationRevision && (await (await client(host)).remote.health()).sessionVersion === 1) {
       return { query: input.query, version: 2, data: { commands: piSessionCommands } };
     }
     if (input.version !== 1 && !(input.query === "preview" && [2, 3].includes(input.version)) && !(input.query === "workspace" && input.version === 2) ||
-        input.operationId || !host?.enabled || host.removed || revision(host) !== input.configurationRevision ||
-        driver === "codex" && !hosts.hasCodex(host.slug)) {
+        input.operationId || !host?.enabled || revision(host) !== input.configurationRevision ||
+        driver === "codex" && !hasCodex(host.slug)) {
       throw new ProviderError("conflict", "Remote provider configuration changed or is unavailable");
     }
     if (input.query === "workspace" && driver === "pi") {
@@ -473,7 +478,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       const { remote } = await client(host);
       const data = await remote.workspace(args);
       const current = findHost(input.providerId);
-      if (!current?.enabled || current.removed || revision(current) !== input.configurationRevision) {
+      if (!current?.enabled || revision(current) !== input.configurationRevision) {
         throw new ProviderError("conflict", "Remote provider configuration changed");
       }
       return { query: input.query, version: input.version, data };
@@ -527,11 +532,11 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   }
   async function worktree(input: WorktreeArgs) {
     const host = findHost(input.providerId);
-    if (driverFor(input.providerId) !== "pi" || !host?.enabled || host.removed) throw new ProviderError("not_found", "Remote Pi provider is unavailable");
+    if (driverFor(input.providerId) !== "pi" || !host?.enabled) throw new ProviderError("not_found", "Remote Pi provider is unavailable");
     const { remote } = await client(host);
     if ((await remote.health()).workspaceVersion !== 1) throw new ProviderError("not_found", "Remote Pi workspace is unavailable");
     const current = findHost(input.providerId);
-    if (stopping.signal.aborted || !current?.enabled || current.removed || current.endpoint !== host.endpoint) {
+    if (stopping.signal.aborted || !current?.enabled || current.endpoint !== host.endpoint) {
       throw new ProviderError("conflict", "Remote Pi node changed");
     }
     // A retry must not dispatch the same intent to a replacement endpoint.
@@ -578,7 +583,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
   }
   async function settingsView() {
     const tokens = await credentials();
-    const configured = hosts.list().filter(host => !host.removed);
+    const configured = list();
     const items = configured.map(host => view(host, tokens));
     const nodes = configured.map(updates.describe);
     const banners = nodes.flatMap((node, i) => !items[i].enabled ? [] : [
@@ -605,32 +610,54 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       return { ...host, updatePolicy: nodes[index].mode, _actions: nodes[index].actions.map(item => item.id), _status: { tone: available === true ? "success" : available === false || !host.tokenConfigured ? "warning" : "info", label, detail: providerId(host) } };
     }) } };
   }
-  function saveHost(input: Omit<Host, "removed"> | { slug: string }, mode?: string) {
-    return change(async () => {
-      const previous = hosts.get(input.slug);
-      const remove = !("endpoint" in input);
-      if (previous && updates.changing(previous) && (remove || !input.enabled || input.endpoint !== previous.endpoint))
-        throw new ProviderError('conflict', '请先取消或完成节点更新');
-      const host = remove ? hosts.remove(input.slug) : hosts.put(input);
-      if (previous && (remove || previous.endpoint !== host.endpoint)) updates.forget(previous);
-      if (!remove && mode !== undefined) updates.setPolicy(host, mode || 'manual');
-      registrationDirty = true;
-      await sync(remove ? undefined : host);
-      return view(host, await credentials());
-    });
+  function checkHosts(rows: unknown) {
+    const next = configuredHosts(rows);
+    for (const run of open.all()) {
+      if (next.get(run.slug)?.endpoint !== run.endpoint) throw new ProviderError("conflict", "This host has an unsettled conversation");
+    }
+    for (const previous of hosts.values()) {
+      const host = next.get(previous.slug);
+      if ((!host?.enabled || host.endpoint !== previous.endpoint) && updates.changing(previous))
+        throw new ProviderError("conflict", "请先取消或完成节点更新");
+    }
+    return next;
+  }
+  function preview(input: NonNullable<ReturnType<typeof settingsInput.parse>["input"]>) {
+    const next = new Map(hosts);
+    if (input.action === "delete-item") {
+      if (!next.delete(input.itemKey)) throw new ProviderError("not_found", "Host not found");
+    } else {
+      const { updatePolicy, ...item } = input.item;
+      const mode = updatePolicy ?? hosts.get(item.slug)?.updatePolicy;
+      next.set(item.slug, mode ? { ...item, updatePolicy: mode } : item);
+    }
+    return { ok: true, message: "OK", settings: { hosts: [...checkHosts([...next.values()]).values()] } };
   }
   return {
+    configure(rows: unknown) {
+      const next = checkHosts(rows);
+      if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_hosts'").get()) {
+        const pending = db.query<{ digest: string }, []>("SELECT digest FROM pending_hosts").get();
+        if (pending && pending.digest !== configurationDigest(next)) throw new ProviderError("conflict", "请先导出并应用原 Remote 主机和更新策略");
+        db.exec("DROP TABLE pending_hosts");
+      }
+      for (const host of hosts.values()) if (next.get(host.slug)?.endpoint !== host.endpoint) {
+        updates.forget(host);
+        db.query("DELETE FROM codex_hosts WHERE slug=?").run(host.slug);
+      }
+      hosts = next;
+      registrationDirty = true;
+    },
     async activate() { registrationDirty = true; await change(sync); },
     resume() { for (const row of open.all()) follow(row.operationId); },
     async refresh() {
       if (registrationDirty) await change(() => sync());
-      await Promise.all(hosts.list().map(host => updates.refresh(host)));
+      await Promise.all(list().map(host => updates.refresh(host)));
     },
     async stop() {
       previews.stop();
       stopping.abort();
       await Promise.all([mutations, updates.close(), ...following.values(), ...executingTools.values()]);
-      hosts.close();
       db.close();
     },
     async handle(name: keyof typeof endpoints, raw: unknown, caller?: { kind?: string; module?: string }) {
@@ -642,7 +669,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       if (name === "hosts") {
         endpoints.hosts.input.parse(raw);
         const values = await credentials();
-        return hosts.list().filter(host => !host.removed).map(host => view(host, values));
+        return list().map(host => view(host, values));
       }
       if (name === "settings") {
         const settings = settingsInput.parse(raw);
@@ -650,7 +677,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
         if (settings.action === "item-action") {
           const host = hosts.get(settings.itemKey!);
           if (settings.actionId !== 'test') {
-            if (!host || !host.enabled || host.removed || !manager)
+            if (!host || !host.enabled || !manager)
               throw new ProviderError('forbidden', '仅允许用户管理已启用节点');
             return { ok: true, message: await updates.act(host, settings.actionId!) };
           }
@@ -672,15 +699,9 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
             return { ok: true, message: `连接成功（${latency} ms），模型列表暂不可读` };
           }
         }
-        if (settings.action === 'upsert-item') {
-          const { updatePolicy, ...host } = settings.item!;
-          if (updatePolicy !== undefined && !manager) throw new ProviderError('forbidden', '需要用户操作');
-          await saveHost(host, updatePolicy);
-        }
-        if (settings.action === "delete-item") await saveHost({ slug: settings.itemKey! });
+        if (settings.action === "validate") return preview(settings.input!);
         return settingsView();
       }
-      if (name === "save-host" || name === "remove-host") return saveHost(endpoints[name].input.parse(raw));
       if (name === "test-host") return health(hosts.get(endpoints["test-host"].input.parse(raw).slug), true);
       if (name === "health") {
         const { providerId } = endpoints.health.input.parse(raw);

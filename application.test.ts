@@ -61,13 +61,28 @@ async function createFixture(serve: (request: Request, url: URL) => Response | P
     throw new Error(`Unexpected runtime call: ${JSON.stringify(target)}`);
   });
   let app = openApplication();
+  let configuration: import("./hosts-config").Host[] = [];
+  async function edit(change: object) {
+    const result = endpoints.settings.output.parse(await app.handle("settings", { action: "validate", input: change }, { kind: "owner" }));
+    if (!("settings" in result) || !result.settings) throw new Error("Missing settings patch");
+    configuration = result.settings.hosts;
+    app.configure(configuration);
+    await app.activate();
+  }
+  async function save(item: import("./hosts-config").Host) {
+    await edit({ action: "upsert-item", collection: "hosts", item });
+    return endpoints.hosts.output.parse(await app.handle("hosts", {})).find(row => row.slug === item.slug);
+  }
+  async function remove({ slug }: { slug: string }) {
+    await edit({ action: "delete-item", collection: "hosts", itemKey: slug });
+  }
   cleanup.defer(() => app.stop());
   const resources = cleanup.move();
   return {
-    data, registrations, requests, notifications, endpoint: server.url.origin,
+    save, remove, data, registrations, requests, notifications, endpoint: server.url.origin,
     stopDaemon: () => server.stop(true),
     activate: () => app.activate(), refresh: () => app.refresh(),
-    async restart() { await app.stop(); app = openApplication(); app.resume(); },
+    async restart() { await app.stop(); app = openApplication(); app.configure(configuration); app.resume(); },
     holdCredentials() {
       const started = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
       credentialGate = { started, proceed };
@@ -101,9 +116,9 @@ test("[REMOTE-024] [REMOTE-001] [REMOTE-002] [REMOTE-004] application settings s
   const node = { ...host, endpoint };
   const disabled = { slug: "disabled", name: "Disabled", endpoint, enabled: false };
   const noCredential = { slug: "no_credential", name: "No credential", endpoint, enabled: true };
-  await handle("save-host", noCredential);
-  expect(await handle("save-host", { ...node, endpoint: `${endpoint}///` })).toEqual({ ...node, tokenConfigured: true });
-  await handle("settings", { action: "upsert-item", collection: "hosts", item: disabled });
+  await fixture.save(noCredential);
+  expect(await fixture.save({ ...node, endpoint: `${endpoint}///` })).toEqual({ ...node, tokenConfigured: true });
+  await fixture.save(disabled);
   const hosts = await handle("hosts", {});
   expect(hosts).toEqual([
     { ...disabled, tokenConfigured: true }, { ...node, tokenConfigured: true }, { ...noCredential, tokenConfigured: false },
@@ -135,7 +150,8 @@ test("[REMOTE-024] [REMOTE-001] [REMOTE-002] [REMOTE-004] application settings s
   expect(await handle("health", { providerId: "remote-no-credential-pi" })).toEqual({ ...health, available: false, error: "Remote credential is missing" });
   expect(requests).toHaveLength(callsBeforeHealth);
 
-  const settings = await handle("settings", { action: "delete-item", collection: "hosts", itemKey: host.slug });
+  await fixture.remove({ slug: host.slug });
+  const settings = await handle("settings", {});
   expect(settings).toMatchObject({ values: { hosts: [{ slug: disabled.slug }, { slug: noCredential.slug }] } });
   expect(registrations.has(providerId)).toBe(false);
   expect(registrations.has('remote-disabled-pi')).toBe(true);
@@ -145,13 +161,14 @@ test("[REMOTE-024] [REMOTE-001] [REMOTE-002] [REMOTE-004] application settings s
   await expect(handle("inspect", { providerId, query: "models", version: 1, configurationRevision: original.configuration?.revision }))
     .rejects.toMatchObject({ code: "conflict" });
   expect(requests).toHaveLength(callsBeforeHealth);
-  expect(await handle("save-host", { ...node, name: "Restored" })).toMatchObject({ ...node, name: "Restored" });
+  expect(await fixture.save({ ...node, name: "Restored" })).toMatchObject({ ...node, name: "Restored" });
   expect(registrations.get(providerId)).toMatchObject({ name: "Restored · Pi", inspections: original.inspections });
   expect(await handle("settings", {})).toMatchObject({ values: { hosts: [
     { slug: disabled.slug }, { slug: host.slug, _status: { label: "待测试" } }, { slug: noCredential.slug },
   ] } });
-  expect(await handle("remove-host", { slug: host.slug })).toEqual({ ...node, name: "Restored", enabled: false, tokenConfigured: true });
-  await expect(handle("remove-host", { slug: "unknown" })).rejects.toMatchObject({ code: "not_found" });
+  await fixture.remove({ slug: host.slug });
+  expect(await handle("hosts", {})).not.toContainEqual(expect.objectContaining({ slug: host.slug }));
+  await expect(fixture.remove({ slug: "unknown" })).rejects.toMatchObject({ code: "not_found" });
 });
 
 test("[REMOTE-003] [REMOTE-008] [REMOTE-009] an unconfirmed stop keeps the original host bound until terminal evidence arrives", async () => {
@@ -183,7 +200,7 @@ test("[REMOTE-003] [REMOTE-008] [REMOTE-009] an unconfirmed stop keeps the origi
   });
   const { handle, registrations } = fixture;
   const node = { ...host, endpoint: fixture.endpoint };
-  await handle("save-host", node);
+  await fixture.save(node);
   const input = { ...operation, callbacks: crypto.randomUUID(), providerId, configurationRevision: registrations.get(providerId)!.configuration!.revision,
     runId: "fenced-run", lane: "foreground", cwd: fixture.data, sessionDir: join(fixture.data, "fenced-session"), sessionId: null,
     prompt: "fixture", systemPrompt: "fixture", resources: "configured", deadline: null };
@@ -196,13 +213,13 @@ test("[REMOTE-003] [REMOTE-008] [REMOTE-009] an unconfirmed stop keeps the origi
   await expect(handle("inject", message)).rejects.toMatchObject({ code: "unknown" });
   await expect(handle("abort", operation)).rejects.toMatchObject({ code: "unknown" });
   const replacement = `${fixture.endpoint}/replacement`;
-  await expect(handle("save-host", { ...node, endpoint: replacement })).rejects.toMatchObject({ code: "conflict" });
-  await expect(handle("remove-host", { slug: host.slug })).rejects.toMatchObject({ code: "conflict" });
+  await expect(fixture.save({ ...node, endpoint: replacement })).rejects.toMatchObject({ code: "conflict" });
+  await expect(fixture.remove({ slug: host.slug })).rejects.toMatchObject({ code: "conflict" });
   expect(await handle("hosts", {})).toEqual([{ ...node, tokenConfigured: true }]);
   expect(await handle("status", operation)).toEqual({ ...operation, outcome: null, failure: false });
 
   const disabled = { ...node, enabled: false };
-  await handle("save-host", disabled);
+  await fixture.save(disabled);
   const blocked = { operationId: "disabled-operation" };
   expect(await handle("start", { ...input, ...blocked, configurationRevision: registrations.get(providerId)!.configuration!.revision })).toEqual(blocked);
   expect(await handle("status", blocked)).toMatchObject({ ...blocked, outcome: { outcome: "unavailable" } });
@@ -211,7 +228,7 @@ test("[REMOTE-003] [REMOTE-008] [REMOTE-009] an unconfirmed stop keeps the origi
   expect(await handle("abort", operation)).toEqual({ requested: true });
   await stopped.promise;
   expect(await handle("status", operation)).toEqual({ ...operation, outcome: null, failure: false });
-  await expect(handle("remove-host", { slug: host.slug })).rejects.toMatchObject({ code: "conflict" });
+  await expect(fixture.remove({ slug: host.slug })).rejects.toMatchObject({ code: "conflict" });
   outcome = terminal;
   const deadline = Date.now() + 3_000;
   let state = await handle("status", operation);
@@ -221,15 +238,15 @@ test("[REMOTE-003] [REMOTE-008] [REMOTE-009] an unconfirmed stop keeps the origi
   }
   expect(state).toEqual({ ...operation, outcome: terminal, failure: false });
   expect(await handle("abort", operation)).toEqual({ requested: true });
-  expect(await handle("save-host", { ...disabled, endpoint: replacement })).toMatchObject({ endpoint: replacement });
-  await handle("remove-host", { slug: host.slug });
+  expect(await fixture.save({ ...disabled, endpoint: replacement })).toMatchObject({ endpoint: replacement });
+  await fixture.remove({ slug: host.slug });
   expect(await handle("hosts", {})).toEqual([]);
 });
 
 test("[REMOTE-009] cancellation while credentials are pending settles before the daemon receives a launch", async () => {
   await using fixture = await createFixture(() => new Response(null, { status: 500 }));
   const { handle, registrations, requests } = fixture;
-  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  await fixture.save({ ...host, endpoint: fixture.endpoint });
   const operation = { operationId: "cancel-before-dispatch" };
   const gate = fixture.holdCredentials();
   try {
@@ -278,7 +295,7 @@ test("[REMOTE-005] [REMOTE-010] [REMOTE-015] admitted remote inputs and terminal
     return new Response(null, { status: 404 });
   });
   const { handle, registrations } = fixture;
-  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  await fixture.save({ ...host, endpoint: fixture.endpoint });
   const tool = { name: "m_fixture_list", description: "fixture", parameters: { type: "object" }, reference: crypto.randomUUID() };
   const start = { callbacks: crypto.randomUUID(), providerId, configurationRevision: registrations.get(providerId)!.configuration!.revision,
     runId: "admitted-run", lane: "foreground", cwd: fixture.data, sessionDir: join(fixture.data, "admitted-session"), sessionId: "prior-session",
@@ -299,7 +316,7 @@ test("[REMOTE-005] [REMOTE-010] [REMOTE-015] admitted remote inputs and terminal
   expect(await handle("status", rejected)).toMatchObject({ outcome: { outcome: "unavailable", error: "The remote driver does not support image input" } });
   expect(dispatched).toEqual([]);
   imageSupport = true;
-  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  await fixture.save({ ...host, endpoint: fixture.endpoint });
   expect(registrations.get(providerId)?.capabilities.images).toBe(true);
   for (const value of ["finished", "failed", "timed_out", "unavailable"] as const) {
     const operation = { operationId: `terminal-${value}` };
@@ -393,7 +410,7 @@ test("[REMOTE-006] [REMOTE-010] [REMOTE-011] the original operation recovers a l
     return new Response(null, { status: 404 });
   }, undefined, async args => { delegated.resolve(args); return completeTool.promise; });
   const { handle, registrations } = fixture;
-  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  await fixture.save({ ...host, endpoint: fixture.endpoint });
   const tool = { name: "m_fixture_list", description: "fixture", parameters: { type: "object" }, reference: crypto.randomUUID() };
   const start = { ...operation, callbacks: crypto.randomUUID(), providerId, configurationRevision: registrations.get(providerId)!.configuration!.revision,
     runId: "original-run", lane: "foreground", cwd: fixture.data, sessionDir: join(fixture.data, "original-session"), sessionId: null,
@@ -507,7 +524,7 @@ test("[REMOTE-007] [REMOTE-015] Remote relays granted tools and hooks, retains a
     return contribution;
   });
   const { handle, registrations } = fixture;
-  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  await fixture.save({ ...host, endpoint: fixture.endpoint });
   const log = spyOn(console, "error").mockImplementation(() => {});
   try {
     await handle("start", { ...operation, callbacks, providerId, configurationRevision: registrations.get(providerId)!.configuration!.revision,
@@ -548,10 +565,10 @@ test("[REMOTE-002] [REMOTE-015] registration failures preserve the saved host an
   const otherId = "remote-next-node-pi";
   const log = spyOn(console, "error").mockImplementation(() => {});
   try {
-    await expect(handle("save-host", node)).rejects.toMatchObject({ code: "conflict", message: "Host was saved locally but its provider registration failed" });
+    await expect(fixture.save(node)).rejects.toMatchObject({ code: "conflict", message: "Remote provider registration failed" });
     expect(await handle("hosts", {})).toEqual([{ ...node, tokenConfigured: true }]);
     expect(registrations.has(providerId)).toBe(false);
-    await handle("save-host", other);
+    await expect(fixture.save(other)).rejects.toMatchObject({ code: "conflict" });
     expect(registrations.get(otherId)).toMatchObject({ id: otherId });
     expect(log.mock.calls).toContainEqual([JSON.stringify({ component: "remote", event: "host_registration_failed", error: "Local Chrona could not register the provider" })]);
     expect(JSON.stringify(log.mock.calls)).not.toContain(token);
@@ -574,7 +591,7 @@ test("[REMOTE-004] health and settings report online, unavailable, and missing m
   });
   const { handle, endpoint } = fixture;
   const probe = { action: "item-action", collection: "hosts", itemKey: host.slug, actionId: "test" };
-  await handle("save-host", { ...host, endpoint });
+  await fixture.save({ ...host, endpoint });
   expect(await handle("settings", {})).toMatchObject({ values: { hosts: [{ _status: { label: "待测试" } }] } });
   expect(await handle("health", { providerId })).toEqual(health);
   expect(await handle("test-host", { slug: host.slug })).toEqual(health);
@@ -595,7 +612,7 @@ test("[REMOTE-004] health and settings report online, unavailable, and missing m
 test("application projects generated daemon capabilities onto public Pi health", async () => {
   let response: unknown = daemonHealth;
   await using fixture = await createFixture(() => Response.json(response));
-  await fixture.handle("save-host", { ...host, endpoint: fixture.endpoint });
+  await fixture.save({ ...host, endpoint: fixture.endpoint });
   const capabilities = fc.record({
     conversation: fc.boolean(), completion: fc.boolean(), native: fc.boolean(), images: fc.boolean(), interactions: fc.boolean(), resume: fc.boolean(),
     liveTranscript: fc.option(fc.constant(true), { nil: undefined }),
@@ -649,7 +666,7 @@ test("[CHAT-080] Remote advertises commands for capable Pi and reads only its di
     return new Response(null, { status: 404 });
   });
   const { handle, registrations } = fixture;
-  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  await fixture.save({ ...host, endpoint: fixture.endpoint });
   expect(registrations.get(providerId)!.inspections).toContainEqual({ query: "commands", version: 1, scope: "run" });
   expect(registrations.get(codexId)!.inspections?.some(item => item.query === "commands")).toBe(false);
   expect(await handle("health", { providerId })).toEqual(health);
@@ -697,7 +714,7 @@ test("[REMOTE-012] application routes inspections, uses public model pages and s
     }
   });
   const { handle, registrations, requests } = fixture;
-  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  await fixture.save({ ...host, endpoint: fixture.endpoint });
   const route = { providerId, version: 1, configurationRevision: registrations.get(providerId)!.configuration!.revision };
   for (const patch of [{ version: 2 }, { operationId: "run-1" }, { configurationRevision: "stale" }]) {
     await expect(handle("inspect", { ...route, query: "environment", ...patch })).rejects.toMatchObject({ code: "conflict" });
@@ -720,7 +737,7 @@ test("[REMOTE-012] application routes inspections, uses public model pages and s
   const path = "/remote/file with spaces.txt";
   const file = await handle("inspect", { ...route, query: "file", args: { path } });
   expect(file).toMatchObject({ query: "file", version: 1, data: { resolvedPath: path, chunk: "[redacted]", eof: true } });
-  await handle("remove-host", { slug: host.slug });
+  await fixture.remove({ slug: host.slug });
   await expect(handle("inspect", { ...route, query: "environment" })).rejects.toMatchObject({ code: "conflict" });
 });
 
@@ -734,7 +751,7 @@ test('[REMOTE-013] v3 returns small text through the authenticated bridge and re
     expect(request.headers.get('range')).toBe('bytes=0-32767');
     return stale ? Response.json({code:'conflict'}, {status:409}) : new Response('test', {status:206, headers:{'content-length':'4'}});
   });
-  await fixture.handle('save-host', { ...host, endpoint: fixture.endpoint });
+  await fixture.save({ ...host, endpoint: fixture.endpoint });
   const open = async () => {
     const token = 'a'.repeat(64);
     const result = await fixture.handle('inspect', { providerId, configurationRevision: fixture.registrations.get(providerId)!.configuration!.revision,
@@ -762,8 +779,8 @@ test("[REMOTE-013] preview references read only the selected host and expire wit
   });
   await using alternate = await createFixture(() => new Response("wrong host"));
   const { handle, registrations, requests } = fixture;
-  await handle("save-host", { ...host, endpoint: fixture.endpoint });
-  await handle("save-host", { slug: "disabled", name: "Alternate", enabled: true, endpoint: alternate.endpoint });
+  await fixture.save({ ...host, endpoint: fixture.endpoint });
+  await fixture.save({ slug: "disabled", name: "Alternate", enabled: true, endpoint: alternate.endpoint });
   const route = { providerId, configurationRevision: registrations.get(providerId)!.configuration!.revision, query: "preview", version: 1 };
   const offer = async (action: "stat" | "list" | "content", fileRevision = "preview-revision") => {
     const args = { action, path, ...(action === "content" && { revision: fileRevision, range: "bytes=0-3" }) };
@@ -802,7 +819,7 @@ test("[REMOTE-012] application classifies HTTP errors and settles unsupported op
   let status = 400;
   await using fixture = await createFixture(() => new Response(null, { status }));
   const { handle, registrations, requests } = fixture;
-  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  await fixture.save({ ...host, endpoint: fixture.endpoint });
   const configurationRevision = registrations.get(providerId)!.configuration!.revision!;
   for (const [httpStatus, code, message] of [
     [400, "invalid", "Remote daemon rejected the request"],
@@ -884,7 +901,7 @@ test("[KERNEL-192] Remote rejects unknown restricted capability and observes a l
     return new Response(null, { status: 404 });
   });
   const { handle, registrations } = fixture;
-  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  await fixture.save({ ...host, endpoint: fixture.endpoint });
   const base = { callbacks: crypto.randomUUID(), providerId, configurationRevision: registrations.get(providerId)!.configuration!.revision,
     lane: "background", cwd: fixture.data, sessionDir: fixture.data, sessionId: null, prompt: "fixture", systemPrompt: "fixture", tools: [] };
   await handle("start", { ...base, operationId: "parent", runId: "parent", resources: "configured", deadline: null });
@@ -913,11 +930,11 @@ test("[KERNEL-192] Remote rejects unknown restricted capability and observes a l
   capability = "current";
   await handle("start", { ...restricted, operationId: "changed", runId: "changed" });
   await capabilitySeen.promise;
-  await handle("save-host", { ...host, name: "Renamed node", endpoint: fixture.endpoint });
+  await fixture.save({ ...host, name: "Renamed node", endpoint: fixture.endpoint });
   capabilityReady.resolve();
   expect(await waitOutcome("changed")).toMatchObject({ outcome: "unavailable", error: "Remote restricted conversation binding or deadline changed" });
   expect(restrictedStarts).toEqual([]);
-  await handle("save-host", { ...host, endpoint: fixture.endpoint });
+  await fixture.save({ ...host, endpoint: fixture.endpoint });
   const child = { ...restricted, operationId: "accepted-loss", runId: "accepted-loss" };
   await handle("start", child);
   await childPolled.promise;
@@ -957,7 +974,7 @@ test("[CHAT-086] [CHAT-087] [REMOTE-019] Remote binds workspace and Chat-only wo
   };
   await using f = await createFixture(serve);
   const current = { ...host, endpoint: f.endpoint };
-  await f.handle("save-host", current);
+  await f.save(current);
   const inspection = { query: "workspace", version: 1, scope: "provider" };
   const registered = f.registrations.get(providerId)!;
   expect(registered.inspections).toContainEqual(inspection);
@@ -979,11 +996,11 @@ test("[CHAT-086] [CHAT-087] [REMOTE-019] Remote binds workspace and Chat-only wo
   await f.restart();
   await expect(f.handle("worktree", { ...input, base: "b".repeat(40) }, chat)).rejects.toMatchObject({ code: "conflict" });
   using replacement = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) { return serve(request, new URL(request.url)); } });
-  await f.handle("save-host", { ...host, endpoint: replacement.url.origin });
+  await f.save({ ...host, endpoint: replacement.url.origin });
   await expect(f.handle("worktree", input, chat)).rejects.toMatchObject({ code: "conflict" });
   expect(created).toBe(1);
   capable = false;
-  await f.handle("save-host", current);
+  await f.save(current);
   expect(f.registrations.get(providerId)?.inspections).not.toContainEqual(inspection);
   await expect(f.handle("worktree", input, chat)).rejects.toMatchObject({ code: "not_found" });
   expect(created).toBe(1);

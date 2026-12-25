@@ -12,7 +12,7 @@ import { createUpdates, target } from './updates';
 import { type Intent } from './maintenance';
 
 const token = 'isolated-maintenance-fixture';
-const host = { slug: 'test', name: 'Test', endpoint: 'http://127.0.0.1', enabled: true, removed: false };
+const host: import('./hosts-config').Host = { slug: 'test', name: 'Test', endpoint: 'http://127.0.0.1', enabled: true };
 const material = join(import.meta.dir, '../release/remote');
 const previous = Buffer.from('test release');
 const from = checksum(previous);
@@ -72,8 +72,8 @@ test('[REMOTE-022] policy survives restart, receipt loss is reconciled, registra
   };
   const open = () => createUpdates(f.db, transport as typeof fetch, async () => token, async () => { if (!healthy) throw Error('not registered'); }, () => true, new AbortController().signal);
   let app = open();
-  app.setPolicy(host, 'notify'); await app.refresh(host); expect(launches).toBe(0);
-  app.setPolicy(host, 'idle'); await app.refresh(host); expect(launches).toBe(1);
+  host.updatePolicy = 'notify'; await app.refresh(host); expect(launches).toBe(0);
+  host.updatePolicy = 'idle'; await app.refresh(host); expect(launches).toBe(1);
   app = open(); await app.refresh(host);
   expect(app.describe(host).mode).toBe('idle'); expect(launches).toBe(1);
   const s = load(f.root); s.trial = s.pending; delete s.pending; save(f.root, s); node = daemon();
@@ -105,7 +105,7 @@ test('[REMOTE-022] legacy nodes get no update request and failed verification pr
     return response;
   };
   const app = createUpdates(f.db, transport as typeof fetch, async () => token, async () => {}, () => true, new AbortController().signal);
-  app.setPolicy(host, 'idle');
+  host.updatePolicy = 'idle';
   await app.refresh(host);
   expect(app.describe(host).detail).toContain('迁移');
   expect(app.describe(host).actions).toHaveLength(0);
@@ -163,7 +163,8 @@ test('[REMOTE-023] real launcher switches, registers and reopens admission throu
   const settings = async (args: object = {}) => app.handle('settings', args, owner) as Promise<any>;
   try {
     expect((await reader.read()).done).toBe(false);
-    await settings({ action: 'upsert-item', collection: 'hosts', item: { slug: 'test', name: 'Test', enabled: true, endpoint, updatePolicy: 'manual' } });
+    app.configure([{ slug: 'test', name: 'Test', enabled: true, endpoint, updatePolicy: 'manual' }]);
+    await app.activate();
     await app.refresh();
     const view = await settings();
     expect(endpoints.settings.output.parse(view)).toMatchObject({ banners: [{ text: expect.stringContaining('Pi 配置 0.85.0') }] });

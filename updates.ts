@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { digestOf, ProviderError } from '@chrona-org/provider-kit/shell/operations';
-import { command, policy, report, sha, type Command, type Report } from './maintenance';
+import { command, report, sha, type Command, type Report } from './maintenance';
 import { revision, type Host } from './hosts-config';
 import { daemon as release, platform, arch } from './daemon-release';
 
@@ -8,20 +8,17 @@ export const target = sha.parse(release.sha256);
 const compatible = (node: Report) => node.platform === platform && node.arch === arch;
 const short = (hash: string) => hash.slice(0, 12);
 const labels = { waiting: '等待空闲', cancelled: '已取消', verified: '已核验', reverted: '验证失败，已恢复', failed: '准备失败，请检查官方版本、网络或磁盘' };
-type Row = { policy: string; request: string | null; blocked: string | null };
+type Row = { request: string | null; blocked: string | null };
 const key = (host: Host) => digestOf([host.slug, host.endpoint]);
 
 export function createUpdates(db: Database, transport: typeof fetch, getToken: (host: Host) => Promise<string>,
   register: (host: Host) => Promise<void>, current: (host: Host) => boolean, signal: AbortSignal) {
-  db.exec("CREATE TABLE IF NOT EXISTS node_updates (host TEXT PRIMARY KEY, policy TEXT NOT NULL DEFAULT 'manual', request TEXT, blocked TEXT)");
-  const read = (host: Host) => db.query<Row, [string]>('SELECT policy,request,blocked FROM node_updates WHERE host=?').get(key(host));
+  db.exec("CREATE TABLE IF NOT EXISTS node_updates (host TEXT PRIMARY KEY, request TEXT, blocked TEXT)");
+  const read = (host: Host) => db.query<Row, [string]>('SELECT request,blocked FROM node_updates WHERE host=?').get(key(host));
   const status = new Map<string, Report | string>();
   const switching = new Set<string>();
   const sent = new Set<string>();
   const running = new Map<string, Promise<void>>();
-  function setPolicy(host: Host, value: string) {
-    db.query('INSERT INTO node_updates(host,policy) VALUES(?,?) ON CONFLICT(host) DO UPDATE SET policy=excluded.policy').run(key(host), policy.parse(value));
-  }
   function remember(host: Host, request: Command | null, blocked: string | null) {
     db.query('INSERT INTO node_updates(host,request,blocked) VALUES(?,?,?) ON CONFLICT(host) DO UPDATE SET request=excluded.request,blocked=excluded.blocked')
       .run(key(host), request && JSON.stringify(request), blocked);
@@ -50,7 +47,7 @@ export function createUpdates(db: Database, transport: typeof fetch, getToken: (
     if (node.pending || node.trial) switching.add(key(host)); else switching.delete(key(host));
     const row = read(host);
     let task = row?.request ? command.parse(JSON.parse(row.request)) : undefined;
-    if (!task && automatic && compatible(node) && row?.policy === 'idle' && row.blocked !== target && !node.pending && !node.trial && node.current !== target) {
+    if (!task && automatic && compatible(node) && host.updatePolicy === 'idle' && row?.blocked !== target && !node.pending && !node.trial && node.current !== target) {
       task = { id: crypto.randomUUID(), action: 'update', from: node.current, target, actor: 'idle' };
       remember(host, task, null);
     }
@@ -76,7 +73,7 @@ export function createUpdates(db: Database, transport: typeof fetch, getToken: (
   }
   function refresh(host: Host, automatic = true) {
     const id = key(host);
-    if (!host.enabled || host.removed || signal.aborted) return Promise.resolve();
+    if (!host.enabled || signal.aborted) return Promise.resolve();
     const prior = running.get(id);
     if (prior) return prior;
     const task = reconcile(host, automatic).catch(error => {
@@ -89,14 +86,14 @@ export function createUpdates(db: Database, transport: typeof fetch, getToken: (
   function describe(host: Host) {
     const value = status.get(key(host));
     const row = read(host);
-    const mode = row?.policy ?? 'manual';
+    const mode = host.updatePolicy ?? 'manual';
     const node = typeof value === 'object' ? value : undefined;
     const actions: { id: string; label: string; confirm: string }[] = [];
     const add = (action: string, label: string, hash: string) => actions.push({
       id: `${action}-${digestOf([revision(host), node?.current, hash, node?.pending?.id, node?.history[0]?.id])}`,
       label, confirm: `${label} · ${short(hash)}？${action === 'cancel' ? '' : '新任务将暂停接收，已有任务结束后切换。'}`,
     });
-    if (node && host.enabled && !host.removed && !node.trial) {
+    if (node && host.enabled && !node.trial) {
       if (node.pending) add('cancel', '取消排队', node.pending.target);
       else if (!row?.request) {
         if (node.current !== target && compatible(node)) add('update', node.active ? '任务结束后更新' : '立即更新', target);
@@ -126,7 +123,7 @@ export function createUpdates(db: Database, transport: typeof fetch, getToken: (
     void refresh(host, false);
     return '请求已保存。节点空闲后切换，请刷新设置核对结果。';
   }
-  return { describe, act, refresh, setPolicy,
+  return { describe, act, refresh,
     pending(host: Host) { return switching.has(key(host)); },
     changing(host: Host) { return sent.has(key(host)) || switching.has(key(host)) || !!read(host)?.request; },
     close: () => Promise.all(running.values()),

@@ -16,7 +16,7 @@ const validInputs = {
   worktree: { providerId, path: "/workspace", base: "a".repeat(40), requestKey: "request" },
   status: { operationId }, abort: { operationId }, inject: { operationId, message: "steer" }, release: { operationId },
   transcript: { providerId, sessionDir, runId: operationId, limit: 1, page: true, cursor: "1" },
-  settings: {}, hosts: {}, "save-host": host, "remove-host": { slug: host.slug }, "test-host": { slug: host.slug },
+  settings: {}, hosts: {}, "test-host": { slug: host.slug },
 } satisfies Record<keyof typeof endpoints, Record<string, unknown>>;
 
 test("schema accepts valid endpoint inputs, supplies defaults and rejects unexpected fields", () => {
@@ -32,8 +32,8 @@ test("schema validates settings action fields and the immutable host key format"
   const input = endpoints.settings.input;
   const collection = "hosts";
   for (const payload of [
-    { action: "upsert-item", collection, item: host },
-    { action: "delete-item", collection, itemKey: host.slug },
+    { action: "validate", input: { action: "upsert-item", collection, item: host } },
+    { action: "validate", input: { action: "delete-item", collection, itemKey: host.slug } },
     { action: "item-action", collection, itemKey: host.slug, actionId: "test" },
   ] as const) expect(input.parse(payload)).toEqual(payload);
   for (const payload of [

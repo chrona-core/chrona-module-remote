@@ -87,6 +87,7 @@ test("[REMOTE-004] [REMOTE-012] registered Chat uses a remote project and preser
     await settingsSave.click();
     await expect(host("fixture-online")).toBeVisible();
     expect((await ownerFetch(`/api/web/modules/${remote.id}/settings`, { action: "upsert-item", collection: "hosts",
+      base: (await (await ownerFetch(`/api/web/modules/${remote.id}/settings`)).json()).base,
       item: { slug: "extra", name: "Extra host", endpoint: "http://127.0.0.1:2", enabled: false } })).ok).toBe(true);
     expect((await ownerFetch("/api/web/secrets/remote_provider_tokens", { value: { extra: token } })).ok).toBe(true);
     await page.reload();

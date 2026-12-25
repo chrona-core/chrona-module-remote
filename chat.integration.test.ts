@@ -6,6 +6,7 @@ import { callSync, kernelOrigin } from "../Chrona/packages/kernel/src/modules/mo
 import { createRuns, liveRuns } from "../Chrona/packages/kernel/src/execution/runs";
 import { startLocalProvider } from "../Chrona/packages/kernel/src/execution/local-runtime";
 import { createProviderChannel } from "../Chrona/packages/kernel/src/agent/provider-channel";
+import { moduleSupervisor } from "../Chrona/packages/kernel/src/modules/module-supervisor";
 import { Store } from "../chrona-module-chat/engine/channels";
 import { startRemoteChatFixture, until } from "./integration/chat.fixture";
 
@@ -33,18 +34,32 @@ test("Chat through the built remote module supports multiple hosts, confirmation
     `import { on, ModelError } from "chrona"; on("tool", event => { if (event.args.token === "bad") throw new ModelError("invalid", "validation error: invalid token cursor"); return { result: { value: event.args.token === "page-2" ? "pong" : "invalid cursor" } }; });`);
     const origin = { ...kernelOrigin(workspaceId), caller: { kind: "module" as const, moduleId: chat.id, module: "chat", hash: chatHash } };
     const owner = { ...kernelOrigin(workspaceId), caller: { kind: "owner" as const, via: null } };
+    const supervisor = moduleSupervisor(ports);
+    await supervisor.reconcile();
+    await until(async () => supervisor.registration(remote.id, remote.activeHash!), result => result.state === "ready");
+    async function edit(input: object) {
+      const { generation: { base } } = (await callSync(ports, owner, "modules.compatibility", { settingsModuleId: remote.id })).output as { generation: { base: object } };
+      const { settings } = (await callSync(ports, owner, { moduleId: remote.id, tool: "settings" }, { action: "validate", input })).output as { settings: { hosts: Record<string, unknown>[] } };
+      const generation = { ...base, change: { name: "remote", settings } };
+      const { generation: { planId } } = (await callSync(ports, owner, "modules.compatibility", { generation })).output as { generation: { planId: string } };
+      await callSync(ports, owner, "modules.switch", { generation, planId }, { key: crypto.randomUUID() });
+      await supervisor.reconcile();
+      await until(async () => (await callSync(ports, owner, { moduleId: remote.id, tool: "hosts" }, {})).output as Record<string, unknown>[],
+        rows => supervisor.registration(remote.id, remote.activeHash!).state === "ready" && rows.length === settings.hosts.length && settings.hosts.every(host => rows.some(row => row.slug === host.slug && row.enabled === host.enabled)));
+    }
+    const save = (item: object) => edit({ action: "upsert-item", collection: "hosts", item });
     for (const [slug, endpoint] of [["online", http.url.origin], ["offline", "http://127.0.0.1:1"], ["missing", http.url.origin]]) {
-      await callSync(ports, owner, { moduleId: remote.id, tool: "save-host" }, { slug, endpoint, name: slug, enabled: true });
+      await save({ slug, endpoint, name: slug, enabled: true });
     }
     const missingHost = { slug: "missing", endpoint: http.url.origin, name: "missing", enabled: true };
-    await callSync(ports, owner, { moduleId: remote.id, tool: "settings" }, { action: "delete-item", collection: "hosts", itemKey: missingHost.slug });
+    await edit({ action: "delete-item", collection: "hosts", itemKey: missingHost.slug });
     const removed = (await callSync(ports, origin, "agent.providers", {})).output as { items: { id: string; available: boolean; inspections?: { query: string }[] }[] };
     const removedProvider = removed.items.find(({ id }) => id === "remote-missing-pi");
     expect(removedProvider).toBeUndefined();
     const offlineProvider = removed.items.find(({ id }) => id === "remote-offline-pi");
     expect(offlineProvider?.available).toBe(false);
     expect(offlineProvider?.inspections).toContainEqual({ query: "directories", scope: "provider", version: 1 });
-    await callSync(ports, owner, { moduleId: remote.id, tool: "save-host" }, missingHost);
+    await save(missingHost);
     const catalog = (await callSync(ports, origin, "agent.providers", {})).output as typeof removed;
     expect(catalog.items.find(({ id }) => id === "remote-missing-pi")?.inspections).toContainEqual({ query: "directories", scope: "provider", version: 1 });
     expect(catalog).toMatchObject({ items: expect.arrayContaining([{ id: "remote-missing-pi", available: false }, { id: "remote-offline-pi", available: false }, { id: "remote-online-pi", available: true }].map(item => expect.objectContaining(item))) });
@@ -132,14 +147,14 @@ test("Chat through the built remote module supports multiple hosts, confirmation
     fixture.disableHooks();
     const stopped = await send("third", "stop turn");
     await until(async () => finished.has(stopped.id), Boolean);
-    const hostTool = { moduleId: remote.id, tool: "save-host" };
     const host = { slug: "online", endpoint: http.url.origin, name: "Renamed online", enabled: false };
-    expect((await callSync(ports, owner, hostTool, host)).output).toMatchObject({ name: host.name, enabled: false });
-    await expect(callSync(ports, owner, hostTool, { ...host, endpoint: "https://other.invalid" })).rejects.toThrow("unsettled conversation");
+    await save(host);
+    expect((await callSync(ports, owner, { moduleId: remote.id, tool: "hosts" }, {})).output).toContainEqual(expect.objectContaining({ name: host.name, enabled: false }));
+    await expect(save({ ...host, endpoint: "https://other.invalid" })).rejects.toThrow("unsettled conversation");
     await chatStore.operate(conversation.id, "stop", "stop", {});
     await stopped.done;
     expect((await db.run.findUniqueOrThrow({ where: { id: stopped.id } })).stopStatus).toBe("confirmed");
-    await callSync(ports, owner, hostTool, { ...host, enabled: true });
+    await save({ ...host, enabled: true });
     async function rejectedRun(key: string, systemPrompt: string, beforeStart: () => void) {
       await callSync(ports, origin, "agent.run", { providerId: "remote-online-pi", prompt: key, lane: "background" }, { key });
       const runs = createRuns(ports, workspaceId), queued = await runs.claimNext("background");

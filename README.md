@@ -1,6 +1,6 @@
 # Chrona Remote
 
-Registers Pi and optional Codex providers running on remote hosts with Chrona. The package includes a separately released Bun daemon. Host records, update state and run receipts use the private `provider` data tree. Tokens come from `remote_provider_tokens`.
+Registers Pi and optional Codex providers running on remote hosts with Chrona. The package includes a separately released Bun daemon. Hosts and maintenance policies come from `settings.hosts`. Driver discovery, update state and run receipts use the private `provider` data tree. Tokens come from `remote_provider_tokens`.
 
 ## Pi launch configuration
 
@@ -41,6 +41,8 @@ bun prepare-launcher.ts /absolute/new/directory /absolute/current-override.conf
 ```
 
 During an idle maintenance window, install the generated `zz-managed.conf` as the last override, reload the user service manager and restart the node. Check any dependent tunnel. Keep the old override and release until the new service passes its connection check. To undo the initial migration, remove only that new override during an idle window, reload and restart the original service. No routine release requires another service edit.
+
+Before upgrading from schema 1, stop the application and run `bun export-hosts.ts <provider directory>` on its original resource. Copy the result into the module's `settings`. The offline migration transfers discovered drivers and keeps a digest until the declared hosts match. It never reads tokens. The kernel retains the original migration snapshot.
 
 Remote settings support manual updates by default, reminders in settings, and automatic updates when idle. Test the connection to refresh a node immediately. The Web settings renderer must support collection row actions for the update, cancel and rollback buttons. The module checks hosts every 30 seconds. A saved request can finish after the browser closes. A node needs access to the official repository on raw.githubusercontent.com. Downloads are limited to 8 MiB, must match the installed release digest, and never use node credentials. If main has moved to a different daemon, update Remote first. The launcher itself stays pinned. Keep the authenticated node endpoint on a trusted network or use TLS. Treat its bearer credential as administrative access.
 
