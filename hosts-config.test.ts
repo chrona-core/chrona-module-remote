@@ -7,7 +7,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fc from "fast-check";
-import { hostInput, legacyProviderId, configuredHosts, providerId, revision } from "./hosts-config";
+import { configurationDigest, hostInput, legacyProviderId, configuredHosts, providerId, revision } from "./hosts-config";
 
 const slugCharacter = fc.constantFrom(..."abcdefghijklmnopqrstuvwxyz0123456789_");
 const slugs = fc.tuple(fc.constantFrom(..."abcdefghijklmnopqrstuvwxyz"), fc.array(slugCharacter, { maxLength: 39 }))
@@ -75,6 +75,15 @@ test("[REMOTE-001] hosts-config rejects generated malformed inputs and leaves th
     expect(() => configuredHosts([raw])).toThrow();
     expect(hosts.get(validHost.slug)).toEqual(validHost);
   }));
+});
+
+test("[REMOTE-001] [CONFIG-002] implicit and explicit defaults share the same run binding and migration digest", () => {
+  const row = { slug: "nikki", endpoint: validHost.endpoint };
+  const implicit = configuredHosts([row]);
+  const explicit = configuredHosts([{ ...row, name: row.slug, enabled: true, updatePolicy: "manual" }]);
+  expect(revision(implicit.get(row.slug)!)).toBe(revision(explicit.get(row.slug)!));
+  expect(configurationDigest(implicit)).toBe(configurationDigest(explicit));
+  expect(configurationDigest(implicit)).not.toBe(configurationDigest(configuredHosts([{ ...row, updatePolicy: "idle" }])));
 });
 
 test("[REMOTE-001] [CONFIG-002] invalid collections cannot silently replace an existing host", () => {

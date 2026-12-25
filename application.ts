@@ -15,7 +15,7 @@ import { piSessionCommands } from '@chrona-org/provider-kit/drivers/pi/adapter/p
 import { createPreviewBridge } from "@chrona-org/provider-kit/transport/preview-bridge";
 import { requireChatWorktreeCaller, workspaceArgs, type WorktreeArgs } from "@chrona-org/provider-kit/transport/workspace";
 import { createUpdates } from './updates';
-import { configurationDigest, configuredHosts, providerId, revision, secretName, type Host } from "./hosts-config";
+import { configurationDigest, parseHostConfiguration, providerId, revision, secretName, type Host, type HostConfig } from "./hosts-config";
 import { endpoints, inspectInput, settingsInput, startInput, transcriptInput } from "./schema";
 
 type Start = z.infer<typeof startInput>;
@@ -81,7 +81,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     saveToolCall.run(id, event.callId, JSON.stringify(event));
     checkpoint.run(seq, null, null, id);
   });
-  let hosts = new Map<string, Host>();
+  let { rows: hostRows, hosts } = parseHostConfiguration([]);
   const list = () => [...hosts.values()].sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
   db.exec("CREATE TABLE IF NOT EXISTS codex_hosts (slug TEXT PRIMARY KEY)");
   const knownCodex = db.query("SELECT slug FROM codex_hosts WHERE slug = ?");
@@ -594,7 +594,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
       key: "hosts", kind: "collection", label: "主机", itemKey: "slug", itemTitleField: "name", itemSubtitleField: "endpoint", addLabel: "添加远端主机",
       fields: [
         { key: "slug", kind: "string", label: "主机标识", required: true, immutableOnEdit: true },
-        { key: "name", kind: "string", label: "显示名称", required: true },
+        { key: "name", kind: "string", label: "显示名称", placeholder: "默认使用主机标识" },
         { key: "endpoint", kind: "string", label: "服务地址", required: true, placeholder: "https://host.example" },
         { key: "enabled", kind: "boolean", label: "启用", defaultValue: true },
         { key: 'updatePolicy', kind: 'select', label: '节点更新策略', placeholder: '手动', options: [
@@ -611,41 +611,50 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
     }) } };
   }
   function checkHosts(rows: unknown) {
-    const next = configuredHosts(rows);
+    const next = parseHostConfiguration(rows);
     for (const run of open.all()) {
-      if (next.get(run.slug)?.endpoint !== run.endpoint) throw new ProviderError("conflict", "This host has an unsettled conversation");
+      if (next.hosts.get(run.slug)?.endpoint !== run.endpoint) throw new ProviderError("conflict", "This host has an unsettled conversation");
     }
     for (const previous of hosts.values()) {
-      const host = next.get(previous.slug);
+      const host = next.hosts.get(previous.slug);
       if ((!host?.enabled || host.endpoint !== previous.endpoint) && updates.changing(previous))
         throw new ProviderError("conflict", "请先取消或完成节点更新");
     }
     return next;
   }
   function preview(input: NonNullable<ReturnType<typeof settingsInput.parse>["input"]>) {
-    const next = new Map(hosts);
+    const next = new Map(hostRows.map(row => [row.slug, row]));
     if (input.action === "delete-item") {
       if (!next.delete(input.itemKey)) throw new ProviderError("not_found", "Host not found");
     } else {
-      const { updatePolicy, ...item } = input.item;
-      const mode = updatePolicy ?? hosts.get(item.slug)?.updatePolicy;
-      next.set(item.slug, mode ? { ...item, updatePolicy: mode } : item);
+      const previous = next.get(input.item.slug);
+      const { updatePolicy, ...fields } = { ...previous, ...input.item };
+      const row: HostConfig = fields;
+      if (updatePolicy) row.updatePolicy = updatePolicy;
+      if (row.name === "") delete row.name;
+      // The settings form echoes effective defaults even when only the endpoint changed.
+      if (previous) {
+        if (previous.name === undefined && row.name === row.slug) delete row.name;
+        if (previous.enabled === undefined && row.enabled === true) delete row.enabled;
+        if (previous.updatePolicy === undefined && row.updatePolicy === "manual") delete row.updatePolicy;
+      }
+      next.set(row.slug, row);
     }
-    return { ok: true, message: "OK", settings: { hosts: [...checkHosts([...next.values()]).values()] } };
+    return { ok: true, message: "OK", settings: { hosts: checkHosts([...next.values()]).rows } };
   }
   return {
     configure(rows: unknown) {
       const next = checkHosts(rows);
       if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_hosts'").get()) {
         const pending = db.query<{ digest: string }, []>("SELECT digest FROM pending_hosts").get();
-        if (pending && pending.digest !== configurationDigest(next)) throw new ProviderError("conflict", "请先导出并应用原 Remote 主机和更新策略");
+        if (pending && pending.digest !== configurationDigest(next.hosts)) throw new ProviderError("conflict", "请先导出并应用原 Remote 主机和更新策略");
         db.exec("DROP TABLE pending_hosts");
       }
-      for (const host of hosts.values()) if (next.get(host.slug)?.endpoint !== host.endpoint) {
+      for (const host of hosts.values()) if (next.hosts.get(host.slug)?.endpoint !== host.endpoint) {
         updates.forget(host);
         db.query("DELETE FROM codex_hosts WHERE slug=?").run(host.slug);
       }
-      hosts = next;
+      ({ rows: hostRows, hosts } = next);
       registrationDirty = true;
     },
     async activate() { registrationDirty = true; await change(sync); },

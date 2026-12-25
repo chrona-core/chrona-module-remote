@@ -61,7 +61,7 @@ async function createFixture(serve: (request: Request, url: URL) => Response | P
     throw new Error(`Unexpected runtime call: ${JSON.stringify(target)}`);
   });
   let app = openApplication();
-  let configuration: import("./hosts-config").Host[] = [];
+  let configuration: import("./hosts-config").HostConfig[] = [];
   async function edit(change: object) {
     const result = endpoints.settings.output.parse(await app.handle("settings", { action: "validate", input: change }, { kind: "owner" }));
     if (!("settings" in result) || !result.settings) throw new Error("Missing settings patch");
@@ -69,7 +69,7 @@ async function createFixture(serve: (request: Request, url: URL) => Response | P
     app.configure(configuration);
     await app.activate();
   }
-  async function save(item: import("./hosts-config").Host) {
+  async function save(item: import("./hosts-config").HostConfig) {
     await edit({ action: "upsert-item", collection: "hosts", item });
     return endpoints.hosts.output.parse(await app.handle("hosts", {})).find(row => row.slug === item.slug);
   }
@@ -95,6 +95,30 @@ async function createFixture(serve: (request: Request, url: URL) => Response | P
     [Symbol.asyncDispose]: () => resources.disposeAsync(),
   };
 }
+
+test("[REMOTE-001] [CONFIG-004] minimal host rows resolve defaults without writing them back during validation", async () => {
+  await using fixture = await createFixture(() => Response.json(daemonHealth));
+  const { endpoint, handle, registrations } = fixture;
+  const row = { slug: host.slug, endpoint };
+  const defaults = { ...row, name: row.slug, enabled: true, updatePolicy: "manual" };
+  const preview = (item: object) => handle("settings", { action: "validate", input: { action: "upsert-item", collection: "hosts", item } });
+  expect(await preview(row)).toEqual({ ok: true, message: "OK", settings: { hosts: [row] } });
+  expect(await fixture.save(row)).toEqual({ ...row, name: row.slug, enabled: true, tokenConfigured: true });
+  expect(await handle("settings", {})).toMatchObject({ values: { hosts: [defaults] } });
+  expect(await handle("health", { providerId })).toEqual(health);
+  const registration = registrations.get(providerId)!;
+  expect(registration.name).toBe(`${row.slug} · Pi`);
+
+  const other = { slug: "other", endpoint, name: "other", enabled: true, updatePolicy: "manual" } as const;
+  await fixture.save(other);
+  const changed = `${endpoint}/daemon`;
+  expect(await preview({ ...defaults, endpoint: `${changed}/` })).toEqual({ ok: true, message: "OK",
+    settings: { hosts: [{ ...row, endpoint: changed }, other] } });
+  await fixture.remove(other);
+  await fixture.save({ ...row, updatePolicy: "notify" });
+  expect(registrations.get(providerId)!.configuration).toEqual(registration.configuration);
+  expect(await preview({ ...row, name: "", updatePolicy: "" })).toEqual({ ok: true, message: "OK", settings: { hosts: [row] } });
+});
 
 test("[REMOTE-024] [REMOTE-001] [REMOTE-002] [REMOTE-004] application settings sort hosts, publish defaults and restore a removed provider under the same ID", async () => {
   await using fixture = await createFixture((_request, url) => {

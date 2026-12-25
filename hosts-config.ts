@@ -8,10 +8,14 @@ const endpoint = z.url().refine(value => {
   const url = new URL(value);
   return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password && !url.search && !url.hash;
 }).transform(value => new URL(value).href.replace(/\/+$/, ""));
-export const hostInput = z.strictObject({ slug, name: z.string().trim().min(1).max(100), endpoint, enabled: z.boolean() });
+export const hostInput = z.strictObject({ slug, name: z.string().trim().min(1).max(100).optional(), endpoint, enabled: z.boolean().optional() });
 export const hostView = z.strictObject({ slug, name: z.string(), endpoint: z.string(), enabled: z.boolean(), tokenConfigured: z.boolean() });
 export const configuredHost = hostInput.extend({ updatePolicy: policy.optional() });
-export type Host = z.infer<typeof configuredHost>;
+export type HostConfig = z.infer<typeof configuredHost>;
+function resolveHost(row: HostConfig) {
+  return { ...row, name: row.name ?? row.slug, enabled: row.enabled ?? true };
+}
+export type Host = ReturnType<typeof resolveHost>;
 export const legacyProviderId = (host: Pick<Host, "slug">) => `remote-${host.slug.replaceAll("_", "-")}`;
 export const providerId = (host: Pick<Host, "slug">, driver = "pi") => `${legacyProviderId(host)}-${driver}`;
 // Maintenance preference is not part of an existing conversation's remote binding.
@@ -22,10 +26,12 @@ export function configurationDigest(hosts: Map<string, Host>) {
     [slug, name, endpoint, enabled, updatePolicy ?? 'manual']).sort(([a], [b]) => String(a).localeCompare(String(b))));
 }
 
-export function configuredHosts(input: unknown) {
+export function parseHostConfiguration(input: unknown) {
   const rows = z.array(configuredHost).parse(input);
   if (rows.length > 50) throw new ProviderError("capacity", "Remote provider supports at most 50 configured hosts");
-  const result = new Map(rows.map(host => [host.slug, host]));
-  if (result.size !== rows.length) throw new ProviderError("conflict", "Duplicate remote host slug");
-  return result;
+  const hosts = new Map(rows.map(row => [row.slug, resolveHost(row)]));
+  if (hosts.size !== rows.length) throw new ProviderError("conflict", "Duplicate remote host slug");
+  return { rows, hosts };
 }
+
+export const configuredHosts = (input: unknown) => parseHostConfiguration(input).hosts;

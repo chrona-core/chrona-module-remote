@@ -1,6 +1,16 @@
 # Chrona Remote
 
-Registers Pi and optional Codex providers running on remote hosts with Chrona. The package includes a separately released Bun daemon. Hosts and maintenance policies come from `settings.hosts`. Driver discovery, update state and run receipts use the private `provider` data tree. Tokens come from `remote_provider_tokens`.
+Registers Pi and optional Codex providers running on remote hosts with Chrona. The package includes a separately released Bun daemon. Driver discovery, update state and run receipts use the private `provider` data tree. Tokens come from `remote_provider_tokens`.
+
+## Host configuration
+
+In the Remote module configuration, use the host slug as the key:
+
+```ts
+hosts: { nikki: { endpoint: "https://nikki.example" } }
+```
+
+The kernel passes this to Remote as `[{ slug: "nikki", endpoint: "https://nikki.example" }]`. The display name (`name`) defaults to the slug, `enabled` to `true`, and `updatePolicy` to `"manual"`. Validation keeps omitted fields out of the saved configuration. Configure the bearer token separately under the same slug in `remote_provider_tokens`.
 
 ## Pi launch configuration
 

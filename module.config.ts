@@ -1,1097 +1,277 @@
-const operationParameters = {
-  "type": "object",
-  "properties": {
-    "operationId": {
-      "type": "string"
-    }
-  },
-  "required": [
-    "operationId"
-  ]
-};
+import { defineModule } from "chrona";
+import { z } from "zod";
+import { daemon } from "./daemon-release.ts";
 
-const subagent = {
-  "type": "object",
-  "required": [
-    "version"
-  ],
-  "properties": {
-    "version": {
-      "type": "number",
-      "const": 1
-    }
-  },
-  "additionalProperties": true
-};
+const host = z.strictObject({
+  slug: z.string().regex(/^[a-z][a-z0-9_]{0,39}$/),
+  name: z.string().optional(),
+  endpoint: z.url({ protocol: /^https?$/ }).meta({ pattern: /^https?:\/\/[^@/?#\s\\]+(?:\/[^?#\s\\]*)?$/.source }),
+  enabled: z.boolean().default(true),
+  updatePolicy: z.enum(["manual", "idle", "notify"]).default("manual"),
+});
 
-const transcriptItems = {
-  "type": "array",
-  "items": {
-    "anyOf": [
-      {
-        "type": "object",
-        "required": [
-          "at",
-          "kind",
-          "text"
-        ],
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "messageId": {
-            "type": "string"
-          },
-          "at": {
-            "type": "string"
-          },
-          "kind": {
-            "type": "string",
-            "const": "text"
-          },
-          "text": {
-            "type": "string"
-          },
-          "thinking": {
-            "type": "boolean",
-            "const": true
-          },
-          "partial": {
-            "type": "boolean",
-            "const": true
-          }
-        },
-        "additionalProperties": false
-      },
-      {
-        "type": "object",
-        "required": [
-          "at",
-          "kind",
-          "inputDigest"
-        ],
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "at": {
-            "type": "string"
-          },
-          "kind": {
-            "type": "string",
-            "const": "user"
-          },
-          "inputDigest": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      {
-        "type": "object",
-        "required": [
-          "at",
-          "kind",
-          "tool",
-          "args"
-        ],
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "messageId": {
-            "type": "string"
-          },
-          "at": {
-            "type": "string"
-          },
-          "kind": {
-            "type": "string",
-            "const": "tool"
-          },
-          "callId": {
-            "type": "string"
-          },
-          "tool": {
-            "type": "string"
-          },
-          "args": {
-            "type": "string"
-          },
-          "partial": {
-            "type": "boolean",
-            "const": true
-          },
-          "argumentChars": {
-            "type": "integer"
-          },
-          "toolPhase": {
-            "type": "string",
-            "enum": [
-              "generating",
-              "ready",
-              "executing",
-              "interrupted"
-            ]
-          },
-          "output": {
-            "type": "string"
-          },
-          "subagent": subagent
-        },
-        "additionalProperties": false
-      },
-      {
-        "type": "object",
-        "required": [
-          "at",
-          "kind",
-          "tool",
-          "text",
-          "error"
-        ],
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "at": {
-            "type": "string"
-          },
-          "kind": {
-            "type": "string",
-            "const": "result"
-          },
-          "callId": {
-            "type": "string"
-          },
-          "tool": {
-            "type": "string"
-          },
-          "text": {
-            "type": "string"
-          },
-          "error": {
-            "type": "boolean"
-          },
-          "batchDetails": {
-            "type": "object",
-            "required": [
-              "items",
-              "total",
-              "succeeded",
-              "failed"
-            ],
-            "properties": {
-              "items": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "required": [
-                    "index",
-                    "toolName",
-                    "isError",
-                    "resultText",
-                    "truncated"
-                  ],
-                  "properties": {
-                    "index": {
-                      "type": "integer"
-                    },
-                    "toolName": {
-                      "type": "string",
-                      "enum": [
-                        "read",
-                        "grep",
-                        "find",
-                        "ls",
-                        "bash"
-                      ]
-                    },
-                    "isError": {
-                      "type": "boolean"
-                    },
-                    "resultText": {
-                      "type": "string"
-                    },
-                    "truncated": {
-                      "type": "boolean"
-                    }
-                  },
-                  "additionalProperties": false
-                }
-              },
-              "total": {
-                "type": "integer"
-              },
-              "succeeded": {
-                "type": "integer"
-              },
-              "failed": {
-                "type": "integer"
-              }
-            },
-            "additionalProperties": false
-          },
-          "subagent": subagent
-        },
-        "additionalProperties": false
-      }
-    ]
-  }
-};
+const transcriptItems = z.array(z.union([
+  z.strictObject({
+    id: z.string().optional(),
+    messageId: z.string().optional(),
+    at: z.string(),
+    kind: z.literal("text"),
+    text: z.string(),
+    thinking: z.literal(true).optional(),
+    partial: z.literal(true).optional(),
+  }),
+  z.strictObject({ id: z.string().optional(), at: z.string(), kind: z.literal("user"), inputDigest: z.string() }),
+  z.strictObject({
+    id: z.string().optional(),
+    messageId: z.string().optional(),
+    at: z.string(),
+    kind: z.literal("tool"),
+    callId: z.string().optional(),
+    tool: z.string(),
+    args: z.string(),
+    partial: z.literal(true).optional(),
+    argumentChars: z.int().optional(),
+    toolPhase: z.enum(["generating", "ready", "executing", "interrupted"]).optional(),
+    output: z.string().optional(),
+    subagent: z.looseObject({ version: z.literal(1) }).optional(),
+  }),
+  z.strictObject({
+    id: z.string().optional(),
+    at: z.string(),
+    kind: z.literal("result"),
+    callId: z.string().optional(),
+    tool: z.string(),
+    text: z.string(),
+    error: z.boolean(),
+    batchDetails: z.strictObject({
+      items: z.array(z.strictObject({
+          index: z.int(),
+          toolName: z.enum(["read", "grep", "find", "ls", "bash"]),
+          isError: z.boolean(),
+          resultText: z.string(),
+          truncated: z.boolean(),
+        })),
+      total: z.int(),
+      succeeded: z.int(),
+      failed: z.int(),
+    }).optional(),
+    subagent: z.looseObject({ version: z.literal(1) }).optional(),
+  }),
+]));
 
-const healthOutput = {
-  "type": "object",
-  "required": [
-    "name",
-    "supportsRunModel",
-    "complete",
-    "available",
-    "sandboxed",
-    "error"
-  ],
-  "properties": {
-    "name": {
-      "type": "string"
-    },
-    "supportsRunModel": {
-      "type": "boolean"
-    },
-    "complete": {
-      "type": "boolean"
-    },
-    "available": {
-      "type": "boolean"
-    },
-    "sandboxed": {
-      "type": "boolean"
-    },
-    "error": {
-      "type": [
-        "string",
-        "null"
-      ]
-    }
-  },
-  "additionalProperties": false
-};
+export default defineModule({
+  name: "remote",
+  version: "0.1.0",
+  description: "Remote Pi and Codex providers for Chrona Chat",
 
-const hostOutput = {
-  "type": "object",
-  "required": [
-    "slug",
-    "name",
-    "endpoint",
-    "enabled",
-    "tokenConfigured"
-  ],
-  "properties": {
-    "slug": {
-      "type": "string"
-    },
-    "name": {
-      "type": "string"
-    },
-    "endpoint": {
-      "type": "string"
-    },
-    "enabled": {
-      "type": "boolean"
-    },
-    "tokenConfigured": {
-      "type": "boolean"
-    }
-  },
-  "additionalProperties": false
-};
+  provides: { provider: "1.0.0" },
 
-const hostParameters = {
-  "type": "object",
-  "properties": {
-    "slug": {
-      "type": "string"
-    }
-  },
-  "required": [
-    "slug"
-  ]
-};
+  dependencies: { "kernel.agent": { version: "^1.2.0" } },
 
-export const moduleConfig = {
-  "manifestVersion": 1,
-  "version": "0.1.0",
-  "provides": {
-    "provider": "1.0.0"
+  runtime: { keepAlive: true, register: true },
+
+  permissions: {
+    effects: ["network"],
+    uses: [
+      "agent.register",
+      "agent.prune",
+      "runtime-callback.event",
+      "runtime-callback.before-agent-start",
+      "tool-delegation.invoke",
+      "secrets.get",
+    ],
   },
-  "requires": {
-    "kernel.agent": "^1.2.0",
-    "kernel.lifecycle": "^1.1.0"
+
+  data: { schema: 2, migrate: "migrate.ts", storage: { provider: { kind: "tree", area: "data" } } },
+
+  settings: {
+    hosts: { title: "Remote hosts", schema: z.array(host).max(50).default([]), itemKey: "slug", apply: "reload" },
   },
-  "name": "remote",
-  "description": "Remote Pi and Codex providers for Chrona Chat",
-  "entry": "index.ts",
-  "tools": [
-    {
-      "name": "health",
-      "description": "health",
-      "output": healthOutput,
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "providerId": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "providerId"
-        ]
-      },
-      "visibility": [
-        "kernel"
-      ],
-      "idempotent": false,
-      "readOnly": true,
-      "policy": "allow",
-      "contract": "provider"
+
+  secrets: { remote_provider_tokens: {} },
+
+  tools: {
+    health: {
+      contract: "provider",
+      description: "health",
+      visibility: ["kernel"],
+      readOnly: true,
+      input: z.strictObject({ providerId: z.string() }),
     },
-    {
-      "name": "start",
-      "description": "start",
-      "output": {
-        "type": "object",
-        "required": [
-          "operationId"
-        ],
-        "properties": {
-          "operationId": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "operationId": {
-            "type": "string"
-          },
-          "runId": {
-            "type": "string"
-          },
-          "token": {
-            "type": "string"
-          },
-          "lane": {
-            "type": "string",
-            "enum": [
-              "foreground",
-              "background"
-            ]
-          },
-          "cwd": {
-            "type": "string"
-          },
-          "sessionDir": {
-            "type": "string"
-          },
-          "sessionId": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "prompt": {
-            "type": "string"
-          },
-          "systemPrompt": {
-            "type": "string"
-          },
-          "resources": {
-            "type": "string",
-            "enum": [
-              "configured",
-              "minimal"
-            ]
-          },
-          "deadline": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "model": {
-            "type": "string"
-          },
-          "images": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "mime": {
-                  "type": "string"
-                },
-                "base64": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "mime",
-                "base64"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "extraTools": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "searchTools": {
-            "type": "boolean"
-          },
-          "tools": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string"
-                },
-                "description": {
-                  "type": "string"
-                },
-                "parameters": {
-                  "type": "object",
-                  "properties": {},
-                  "required": [],
-                  "additionalProperties": true
-                },
-                "reference": {
-                  "type": "string"
-                },
-                "direct": {
-                  "type": "boolean"
-                },
-                "minimumWaitSeconds": {
-                  "type": "number"
-                },
-                "namespace": {
-                  "type": "object",
-                  "properties": {
-                    "name": {
-                      "type": "string"
-                    },
-                    "description": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "name",
-                    "description"
-                  ],
-                  "additionalProperties": false
-                }
-              },
-              "required": [
-                "name",
-                "description",
-                "parameters",
-                "reference"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "hostPaths": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "providerOptions": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-            "additionalProperties": true
-          },
-          "configurationRevision": {
-            "type": "string"
-          },
-          "callbacks": {
-            "type": "string"
-          },
-          "providerId": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "operationId",
-          "runId",
-          "lane",
-          "cwd",
-          "sessionDir",
-          "sessionId",
-          "prompt",
-          "systemPrompt",
-          "resources",
-          "deadline",
-          "callbacks",
-          "providerId"
-        ]
-      },
-      "visibility": [
-        "kernel"
-      ],
-      "idempotent": false,
-      "policy": "allow",
-      "contract": "provider"
+    start: {
+      contract: "provider",
+      description: "start",
+      visibility: ["kernel"],
+      input: z.strictObject({
+        operationId: z.string(),
+        runId: z.string(),
+        token: z.string().optional(),
+        lane: z.enum(["foreground", "background"]),
+        cwd: z.string(),
+        sessionDir: z.string(),
+        sessionId: z.union([z.string(), z.null()]),
+        prompt: z.string(),
+        systemPrompt: z.string(),
+        resources: z.enum(["configured", "minimal"]),
+        deadline: z.union([z.string(), z.null()]),
+        model: z.string().optional(),
+        images: z.array(z.strictObject({ mime: z.string(), base64: z.string() })).optional(),
+        extraTools: z.array(z.string()).optional(),
+        searchTools: z.boolean().optional(),
+        tools: z.array(z.strictObject({
+            name: z.string(),
+            description: z.string(),
+            parameters: z.looseObject({}),
+            reference: z.string(),
+            direct: z.boolean().optional(),
+            minimumWaitSeconds: z.number().optional(),
+            namespace: z.strictObject({ name: z.string(), description: z.string() }).optional(),
+          })).optional(),
+        hostPaths: z.array(z.string()).optional(),
+        providerOptions: z.looseObject({}).optional(),
+        configurationRevision: z.string().optional(),
+        callbacks: z.string(),
+        providerId: z.string(),
+      }),
     },
-    {
-      "name": "inspect",
-      "description": "inspect",
-      "output": {
-        "type": "object",
-        "required": [
-          "query",
-          "version",
-          "data"
-        ],
-        "properties": {
-          "query": {
-            "type": "string"
-          },
-          "version": {
-            "type": "integer"
-          },
-          "data": {
-            "type": "object",
-            "additionalProperties": true
-          }
-        },
-        "additionalProperties": false
-      },
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "query": {
-            "type": "string"
-          },
-          "version": {
-            "type": "number"
-          },
-          "args": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-            "additionalProperties": true
-          },
-          "operationId": {
-            "type": "string"
-          },
-          "configurationRevision": {
-            "type": "string"
-          },
-          "providerId": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "query",
-          "version",
-          "providerId"
-        ]
-      },
-      "visibility": [
-        "kernel"
-      ],
-      "idempotent": false,
-      "readOnly": true,
-      "policy": "allow",
-      "contract": "provider"
+    inspect: {
+      contract: "provider",
+      description: "inspect",
+      visibility: ["kernel"],
+      readOnly: true,
+      input: z.strictObject({
+        query: z.string(),
+        version: z.number(),
+        args: z.looseObject({}).optional(),
+        operationId: z.string().optional(),
+        configurationRevision: z.string().optional(),
+        providerId: z.string(),
+      }),
     },
-    {
-      "name": "worktree",
-      "description": "Create a detached worktree at the confirmed HEAD on the selected Pi node. Chat only.",
-      "output": {
-        "type": "object",
-        "required": [
-          "path",
-          "base"
-        ],
-        "properties": {
-          "path": {
-            "type": "string"
-          },
-          "base": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "providerId": {
-            "type": "string"
-          },
-          "path": {
-            "type": "string"
-          },
-          "base": {
-            "type": "string"
-          },
-          "requestKey": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "providerId",
-          "path",
-          "base",
-          "requestKey"
-        ]
-      },
-      "agentTool": false,
-      "agentCallable": false,
-      "visibility": [
-        "modules"
-      ],
-      "idempotent": true,
-      "policy": "allow",
-      "contract": "provider"
+    worktree: {
+      contract: "provider",
+      description: "Create a detached worktree at the confirmed HEAD on the selected Pi node. Chat only.",
+      visibility: ["modules"],
+      idempotent: true,
+      agent: "never",
+      input: z.strictObject({ providerId: z.string(), path: z.string(), base: z.string(), requestKey: z.string() }),
+      output: z.strictObject({ path: z.string(), base: z.string() }),
     },
-    {
-      "name": "status",
-      "description": "status",
-      "output": {
-        "type": "object",
-        "required": [
-          "operationId",
-          "outcome",
-          "failure"
-        ],
-        "properties": {
-          "operationId": {
-            "type": "string"
-          },
-          "outcome": {
-            "anyOf": [
-              {
-                "type": "object",
-                "required": [
-                  "outcome",
-                  "sessionId",
-                  "error"
-                ],
-                "properties": {
-                  "outcome": {
-                    "type": "string",
-                    "enum": [
-                      "finished",
-                      "failed",
-                      "timed_out",
-                      "unavailable"
-                    ]
-                  },
-                  "sessionId": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "error": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "stopEvidence": {
-                    "type": "string",
-                    "enum": [
-                      "provider_idle",
-                      "turn_cancelled"
-                    ]
-                  }
-                },
-                "additionalProperties": false
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "failure": {
-            "type": "boolean"
-          }
-        },
-        "additionalProperties": false
-      },
-      "parameters": operationParameters,
-      "visibility": [
-        "kernel"
-      ],
-      "idempotent": false,
-      "readOnly": true,
-      "policy": "allow",
-      "contract": "provider"
+    status: {
+      contract: "provider",
+      description: "status",
+      visibility: ["kernel"],
+      readOnly: true,
     },
-    {
-      "name": "abort",
-      "description": "abort",
-      "output": {
-        "type": "object",
-        "required": [
-          "requested"
-        ],
-        "properties": {
-          "requested": {
-            "type": "boolean",
-            "const": true
-          }
-        },
-        "additionalProperties": false
-      },
-      "parameters": operationParameters,
-      "visibility": [
-        "kernel"
-      ],
-      "idempotent": false,
-      "policy": "allow",
-      "contract": "provider"
+    abort: {
+      contract: "provider",
+      description: "abort",
+      visibility: ["kernel"],
     },
-    {
-      "name": "inject",
-      "description": "inject",
-      "output": {
-        "type": "object",
-        "required": [
-          "accepted"
-        ],
-        "properties": {
-          "accepted": {
-            "type": "boolean",
-            "const": true
-          }
-        },
-        "additionalProperties": false
-      },
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "operationId": {
-            "type": "string"
-          },
-          "message": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "operationId",
-          "message"
-        ]
-      },
-      "visibility": [
-        "kernel"
-      ],
-      "idempotent": false,
-      "policy": "allow",
-      "contract": "provider"
+    inject: {
+      contract: "provider",
+      description: "inject",
+      visibility: ["kernel"],
+      input: z.strictObject({ operationId: z.string(), message: z.string() }),
     },
-    {
-      "name": "release",
-      "description": "release",
-      "output": {
-        "type": "object",
-        "required": [
-          "released"
-        ],
-        "properties": {
-          "released": {
-            "type": "boolean",
-            "const": true
-          }
-        },
-        "additionalProperties": false
-      },
-      "parameters": operationParameters,
-      "visibility": [
-        "kernel"
-      ],
-      "idempotent": false,
-      "policy": "allow",
-      "contract": "provider"
+    release: {
+      contract: "provider",
+      description: "release",
+      visibility: ["kernel"],
     },
-    {
-      "name": "transcript",
-      "description": "transcript",
-      "output": {
-        "anyOf": [
-          transcriptItems,
-          {
-            "type": "object",
-            "required": [
-              "items",
-              "nextCursor",
-              "gaps"
-            ],
-            "properties": {
-              "items": transcriptItems,
-              "nextCursor": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "gaps": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "required": [
-                    "reason"
-                  ],
-                  "properties": {
-                    "reason": {
-                      "type": "string"
-                    }
-                  },
-                  "additionalProperties": false
-                }
-              }
-            },
-            "additionalProperties": false
-          }
-        ]
-      },
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "providerId": {
-            "type": "string"
-          },
-          "sessionDir": {
-            "type": "string"
-          },
-          "limit": {
-            "type": "number"
-          },
-          "runId": {
-            "type": "string"
-          },
-          "page": {
-            "type": "boolean"
-          },
-          "cursor": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "providerId",
-          "sessionDir",
-          "limit"
-        ]
-      },
-      "visibility": [
-        "kernel"
-      ],
-      "idempotent": false,
-      "readOnly": true,
-      "policy": "allow",
-      "contract": "provider"
+    transcript: {
+      contract: "provider",
+      description: "transcript",
+      visibility: ["kernel"],
+      readOnly: true,
+      input: z.strictObject({
+        providerId: z.string(),
+        sessionDir: z.string(),
+        limit: z.number(),
+        runId: z.string().optional(),
+        page: z.boolean().optional(),
+        cursor: z.string().optional(),
+      }),
+      output: z.union([
+        transcriptItems,
+        z.strictObject({
+          items: transcriptItems,
+          nextCursor: z.string().nullable(),
+          gaps: z.array(z.strictObject({ reason: z.string() })),
+        }),
+      ]),
     },
-    {
-      "name": "settings",
-      "description": "Read or validate Remote host configuration and test connectivity.",
-      "output": {
-        "anyOf": [
-          {
-            "type": "object",
-            "required": [
-              "version",
-              "sections",
-              "values"
-            ],
-            "properties": {
-              "version": {
-                "type": "number",
-                "const": 1
-              },
-              "banners": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "required": [
-                    "tone",
-                    "text"
-                  ],
-                  "properties": {
-                    "tone": {
-                      "type": "string",
-                      "enum": [
-                        "warning",
-                        "info"
-                      ]
-                    },
-                    "text": {
-                      "type": "string"
-                    }
-                  },
-                  "additionalProperties": false
-                }
-              },
-              "sections": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "required": [
-                    "id",
-                    "title"
-                  ],
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "title": {
-                      "type": "string"
-                    }
-                  },
-                  "additionalProperties": true
-                }
-              },
-              "values": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": true
-              }
-            },
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "required": [
-              "ok",
-              "message"
-            ],
-            "properties": {
-              "ok": {
-                "type": "boolean"
-              },
-              "message": {
-                "type": "string"
-              },
-              "settings": { "type": "object", "properties": {}, "additionalProperties": true }
-            },
-            "additionalProperties": false
-          }
-        ]
-      },
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "action": {
-            "type": "string",
-            "enum": [
-              "read",
-              "validate",
-              "item-action"
-            ]
-          },
-          "collection": {
-            "type": "string"
-          },
-          "input": { "type": "object", "properties": {}, "additionalProperties": true },
-          "itemKey": {
-            "type": "string"
-          },
-          "actionId": {
-            "type": "string"
-          }
-        },
-        "required": []
-      },
-      "agentTool": false,
-      "agentCallable": false,
-      "visibility": [
-        "owner"
-      ],
-      "idempotent": false,
-      "policy": "allow"
+    settings: {
+      description: "Read or validate Remote host configuration and test connectivity.",
+      agent: "never",
+      input: z.strictObject({
+        action: z.enum(["read", "validate", "item-action"]).optional(),
+        collection: z.string().optional(),
+        input: z.looseObject({}).optional(),
+        itemKey: z.string().optional(),
+        actionId: z.string().optional(),
+      }),
+      output: z.union([
+        z.strictObject({
+          version: z.literal(1),
+          banners: z.array(z.strictObject({ tone: z.enum(["warning", "info"]), text: z.string() })).optional(),
+          sections: z.array(z.looseObject({ id: z.string(), title: z.string() })),
+          values: z.looseObject({}),
+        }),
+        z.strictObject({ ok: z.boolean(), message: z.string(), settings: z.looseObject({}).optional() }),
+      ]),
     },
-    {
-      "name": "hosts",
-      "description": "List configured remote Pi hosts and their credential status.",
-      "output": {
-        "type": "array",
-        "items": hostOutput
-      },
-      "parameters": {
-        "type": "object",
-        "properties": {},
-        "required": []
-      },
-      "agentTool": false,
-      "visibility": [
-        "owner"
-      ],
-      "idempotent": false,
-      "readOnly": true,
-      "policy": "allow"
+    hosts: {
+      agent: "explicit",
+      description: "List configured remote Pi hosts and their credential status.",
+      readOnly: true,
+      input: z.strictObject({}),
+      output: z.array(z.strictObject({
+          slug: z.string(),
+          name: z.string(),
+          endpoint: z.string(),
+          enabled: z.boolean(),
+          tokenConfigured: z.boolean(),
+        })),
     },
-    {
-      "name": "test-host",
-      "description": "Check connectivity and Pi runtime health for a remote host.",
-      "output": healthOutput,
-      "parameters": hostParameters,
-      "agentTool": false,
-      "visibility": [
-        "owner"
-      ],
-      "idempotent": false,
-      "readOnly": true,
-      "policy": "allow"
-    }
-  ],
-  "keepAlive": true,
-  "register": true,
-  "content": false,
-  "uses": [
-    "agent.register",
-    "agent.prune",
-    "runtime-callback.event",
-    "runtime-callback.before-agent-start",
-    "tool-delegation.invoke",
-    "secrets.get"
-  ],
-  "admin": false,
-  "packages": [],
-  "secrets": [
-    "remote_provider_tokens"
-  ],
-  "effects": [
-    "network"
-  ],
-  "params": {},
-  "data": {
-    "schema": 2, "migrate": "migrate.ts"
+    "test-host": {
+      agent: "explicit",
+      description: "Check connectivity and Pi runtime health for a remote host.",
+      readOnly: true,
+      input: z.strictObject({ slug: z.string() }),
+      output: z.strictObject({
+        name: z.string(),
+        supportsRunModel: z.boolean(),
+        complete: z.boolean(),
+        available: z.boolean(),
+        sandboxed: z.boolean(),
+        error: z.string().nullable(),
+      }),
+    },
   },
-  "tests": [
-    "material-test.ts"
-  ],
-  "metadata": {
-    "schema": 1,
-    "title": "Remote",
-    "titleZh": "远程执行",
-    "description": "通过远程 Chrona Provider daemon 使用 Pi 或 Codex。",
-    "descriptionEn": "Use Pi or Codex through a remote Chrona provider daemon.",
-    "category": "Providers",
-    "categoryZh": "执行提供方",
-    "icon": "server"
-  }
-};
+
+  build: {
+    scripts: {
+      "index.ts": "runtime.ts",
+      "launcher.js": "launcher-cli.ts",
+      "prepare-launcher.ts": "prepare-launcher.ts",
+    },
+    assets: [
+      daemon,
+      "LICENSE",
+      "THIRD-PARTY-NOTICES.txt",
+    ],
+    tests: ["material-test.ts"],
+  },
+
+  metadata: {
+    schema: 1,
+    title: "Remote",
+    titleZh: "远程执行",
+    description: "通过远程 Chrona Provider daemon 使用 Pi 或 Codex。",
+    descriptionEn: "Use Pi or Codex through a remote Chrona provider daemon.",
+    category: "Providers",
+    categoryZh: "执行提供方",
+    icon: "server"
+  },
+});

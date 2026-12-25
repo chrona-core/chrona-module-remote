@@ -38,7 +38,8 @@ test("schema validates settings action fields and the immutable host key format"
   ] as const) expect(input.parse(payload)).toEqual(payload);
   for (const payload of [
     { action: "upsert-item", collection }, { action: "upsert-item", item: host },
-    { action: "upsert-item", collection, item: { ...host, enabled: undefined } },
+    { action: "validate", input: { action: "upsert-item", collection, item: { ...host, enabled: null } } },
+    { action: "validate", input: { action: "upsert-item", collection, item: { slug: host.slug } } },
     { action: "delete-item", collection }, { action: "delete-item", collection, itemKey: "not-a-slug" },
     { action: "item-action", collection, itemKey: host.slug },
     { action: "item-action", collection, itemKey: host.slug, actionId: "restart" },

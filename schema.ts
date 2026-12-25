@@ -13,7 +13,9 @@ export const transcriptInput = routed.extend({ sessionDir: runtimeStartSchema.sh
   limit: z.number().int().min(1).max(300), runId: operationId.optional(), page: z.literal(true).optional(), cursor: z.string().min(1).max(100).optional() });
 const inject = operation.extend({ message: z.string().min(1).max(2 * 1024 * 1024) });
 const edit = z.discriminatedUnion("action", [
-  z.strictObject({ action: z.literal("upsert-item"), collection: z.literal("hosts"), item: hostInput.extend({ updatePolicy: policy.or(z.literal("")).optional() }) }),
+  z.strictObject({ action: z.literal("upsert-item"), collection: z.literal("hosts"), item: hostInput.extend({
+    name: hostInput.shape.name.or(z.literal("")), updatePolicy: policy.or(z.literal("")).optional(),
+  }) }),
   z.strictObject({ action: z.literal("delete-item"), collection: z.literal("hosts"), itemKey: slug }),
 ]);
 export const settingsInput = z.strictObject({

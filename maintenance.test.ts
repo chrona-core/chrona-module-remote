@@ -163,7 +163,7 @@ test('[REMOTE-023] real launcher switches, registers and reopens admission throu
   const settings = async (args: object = {}) => app.handle('settings', args, owner) as Promise<any>;
   try {
     expect((await reader.read()).done).toBe(false);
-    app.configure([{ slug: 'test', name: 'Test', enabled: true, endpoint, updatePolicy: 'manual' }]);
+    app.configure([{ slug: 'test', endpoint }]);
     await app.activate();
     await app.refresh();
     const view = await settings();
@@ -173,6 +173,8 @@ test('[REMOTE-023] real launcher switches, registers and reopens admission throu
     const args = { action: 'item-action', collection: 'hosts', itemKey: 'test', actionId };
     await expect(app.handle('settings', args, { kind: 'module', module: 'other' })).rejects.toThrow();
     expect((await settings(args)).ok).toBe(true);
+    await expect(settings({ action: 'validate', input: { action: 'upsert-item', collection: 'hosts',
+      item: { slug: 'test', endpoint, enabled: false } } })).rejects.toMatchObject({ code: 'conflict' });
     expect((await reader.read()).done).toBe(false);
     expect(load(f.root).trial?.target).toBe(old);
     const blocked = await fetch(endpoint + '/v1/operations/start', { method: 'POST', headers: { Authorization: 'Bearer ' + token } });

@@ -19,7 +19,7 @@
 
 | ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| REMOTE-001 | 主机与更新策略来自 `settings.hosts`，操作回执和能力发现保存在 `provider` 私有数据树 | `hosts` 读取，`settings.validate` 预检后由配置发布添加、编辑 | 返回按 slug 排序的主机视图，保留规范化地址、启用状态和 `tokenConfigured`；重启后配置可恢复 | 无效字段拒绝，最多 50 台有效主机；返回视图只含凭据配置状态 | `Unit` `hosts-config.test.ts` 和 `application.test.ts`（`[REMOTE-001]`，覆盖配置视图、重启、无效配置及 50 台容量） | `tested` |
+| REMOTE-001 | 主机字典键是 `slug`，内核将 `hosts` 转为配置行；操作回执和能力发现保存在 `provider` 私有数据树 | `hosts` 读取，`settings.validate` 预检后由配置发布添加、编辑 | 仅需键和 `endpoint`；名称默认用键，默认启用、手动更新。主机视图按 slug 排序，含规范化地址和 `tokenConfigured`；预检不把缺省字段写回配置 | 无效字段拒绝，最多 50 台有效主机；返回视图只含凭据配置状态 | `Unit` `hosts-config.test.ts` 和 `application.test.ts`（`[REMOTE-001]`，覆盖配置视图、重启、无效配置及 50 台容量） | `tested` |
 | REMOTE-002 | 已配置主机 | 代际登记、保存、更名、移除及重新添加 | 使用稳定的 `remote-<slug>-pi` 标识登记 v1 Provider，公开会话、恢复、实时历史及检查能力；仅为报告可用图片能力的 Pi daemon 声明图片输入；重新添加恢复原标识 | 激活及配置变化按完整配置清理旧版 ID 和已删除主机的所有驱动，离线或停用仍保留；移除后健康不可用且不再声明检查接口；登记失败暴露冲突，暂时登记失败可刷新重试 | `Integration` `application.test.ts`（`[REMOTE-002]`，激活、移除、恢复原标识及登记重试） | `tested` |
 | REMOTE-003 | 主机有未结算对话 | 修改该主机的 URL 或移除 | 返回 `conflict`，保留既有连接信息及未结算对话；结束后可进行修改或移除 | 未知停止的对话继续受此约束；禁用使新调用不可用 | `Integration` `application.test.ts`（`[REMOTE-003]`，真实应用与 loopback daemon，覆盖未知停止、主机变更冲突、禁用及终态释放约束） | `tested` |
 | REMOTE-004 | 主机已启用且凭据存在 | `health`、`test-host` 或设置中的测试连接 | 返回结构化健康状态；测试连接显示成功、耗时及模型页数量或模型暂不可读，设置显示在线、离线、待测试、已停用或缺少凭据 | 未配置凭据、禁用或 daemon 不可达时 `available:false`；不公开凭据值 | `Integration` `application.test.ts`（`[REMOTE-004]`，通过本机 daemon HTTP 夹具验证健康、设置状态、缺凭据及失败） | `tested` |
