@@ -297,7 +297,7 @@ export function createRemoteApplication(data: string, call: RuntimeCall, transpo
             }
             catch (error) {
               const rejected = error instanceof ProviderError && (error.code === "invalid" || error.code === "capacity" || error.code === "forbidden" || error.code === "not_found");
-              const refused = error instanceof TypeError && "code" in error && error.code === "ECONNREFUSED";
+              const refused = error instanceof TypeError && "code" in error && (error.code === "ECONNREFUSED" || error.code === "ConnectionRefused");
               if (!current.dispatched && (rejected || refused) && !operation(id).stopping) {
                 await settleLocally(current, { outcome: "unavailable", sessionId: null, error: explain(error) }, binding);
                 return;
